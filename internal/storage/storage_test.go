@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +27,17 @@ func (f *fakeHost) Run(ctx context.Context, name string, args ...string) ([]byte
 
 func (f *fakeHost) Exists(path string) bool    { return f.exists[path] }
 func (f *fakeHost) MkdirAll(path string) error { return nil }
+
+// Glob answers from the same exists map: a pattern matches the keys it can.
+func (f *fakeHost) Glob(pattern string) ([]string, error) {
+	var out []string
+	for path := range f.exists {
+		if ok, _ := filepath.Match(pattern, path); ok {
+			out = append(out, path)
+		}
+	}
+	return out, nil
+}
 func (f *fakeHost) DiskUsage(path string) (uint64, uint64, error) {
 	return 10 << 30, 20 << 30, nil
 }
@@ -317,6 +329,85 @@ func TestISCSIRequiresTheExpectedMountPoint(t *testing.T) {
 	}
 	if _, err := m.Attach(ctx, cfg); err == nil {
 		t.Fatal("attach must refuse a LUN mounted somewhere else")
+	}
+}
+
+// TestWWIDResolution covers the SAN case that by-path cannot: the LUN is
+// addressed by identifier, and a device reporting a different WWID is refused.
+func TestWWIDResolution(t *testing.T) {
+	ctx := context.Background()
+	wwid := "3600508b400105e210000900000490000"
+	byID := WWIDPath(wwid)
+
+	host := &fakeHost{
+		exists: map[string]bool{byID: true, "/dev/dm-3": true, "/mnt/san": true},
+		respond: func(name string, args []string) (string, error) {
+			switch name {
+			case "readlink":
+				return "/dev/dm-3\n", nil
+			case "findmnt":
+				if len(args) > 0 && args[len(args)-1] == "/dev/dm-3" {
+					return "/mnt/san\n", nil
+				}
+				return "/mnt/san\n", nil
+			}
+			return "", nil
+		},
+	}
+	cfg := Config{Name: "san", Kind: KindISCSI, Path: "/mnt/san",
+		Portal: "10.0.0.5:3260", Target: "iqn.test", WWID: wwid}
+
+	st := New(host).Status(ctx, cfg)
+	if !st.Active {
+		t.Fatalf("a mounted LUN with the right WWID must be active: %+v", st)
+	}
+	if st.Device != "/dev/dm-3" {
+		t.Fatalf("device = %q, want the resolved node", st.Device)
+	}
+	if st.WWIDResolved != wwid {
+		t.Fatalf("wwid = %q", st.WWIDResolved)
+	}
+
+	// A device that reports another WWID must not be trusted.
+	other := &fakeHost{
+		exists: map[string]bool{"/mnt/san": true},
+		respond: func(name string, args []string) (string, error) {
+			if name == "readlink" {
+				return "/dev/dm-4\n", nil
+			}
+			return "", nil
+		},
+	}
+	bad := cfg
+	bad.WWID = "39999999999999999999999999999999"
+	if st := New(other).Status(ctx, bad); st.Active {
+		t.Fatalf("a mismatched WWID must be refused, got %+v", st)
+	}
+}
+
+func TestPathsForCountsPortals(t *testing.T) {
+	ctx := context.Background()
+	cfg := Config{Name: "san", Kind: KindISCSI, Path: "/mnt/san",
+		Portal: "10.0.0.5:3260", Target: "iqn.test", LUN: 0}
+
+	p1 := "/dev/disk/by-path/ip-10.0.0.5:3260-iscsi-iqn.test-lun-0"
+	p2 := "/dev/disk/by-path/ip-10.0.0.6:3260-iscsi-iqn.test-lun-0"
+
+	host := &fakeHost{
+		exists: map[string]bool{p1: true, p2: true, "/mnt/san": true},
+		respond: func(name string, args []string) (string, error) {
+			if name == "readlink" {
+				return "/dev/dm-5\n", nil
+			}
+			if name == "findmnt" {
+				return "/mnt/san\n", nil
+			}
+			return "", nil
+		},
+	}
+	st := New(host).Status(ctx, cfg)
+	if len(st.Paths) != 2 {
+		t.Fatalf("expected two SCSI paths, got %v", st.Paths)
 	}
 }
 

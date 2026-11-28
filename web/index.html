@@ -47,6 +47,7 @@
         <label>Сеть<select name="network" id="import-network-select"></select></label>
         <label>Датастор<select name="datastore" id="import-datastore-select"></select></label>
         <label class="inline"><input type="checkbox" name="verify" checked> проверить загрузку перед выдачей</label>
+        <label class="inline"><input type="checkbox" name="async"> выполнить в фоне</label>
       </div>
       <div class="note">
         Образ конвертируется в qcow2 и публикуется атомарно: существующий файл не перезапишется.
@@ -164,6 +165,7 @@
         <label>Портал (host:port)<input name="portal" placeholder="10.10.0.5:3260"></label>
         <label>Target IQN<input name="target" placeholder="iqn.2005-10.org.freenas.ctl:kvm"></label>
         <label>LUN<input name="lun" type="number" min="0" value="0"></label>
+        <label>WWID<input name="wwid" placeholder="scsi_id; пусто — по by-path"></label>
         <label>Точка монтирования<input name="path" placeholder="по умолчанию — в каталоге данных"></label>
         <label class="inline"><input type="checkbox" name="require_mount"> требовать точку монтирования</label>
       </div>

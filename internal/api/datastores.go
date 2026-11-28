@@ -88,6 +88,7 @@ type createDatastoreRequest struct {
 	Portal       string `json:"portal"`
 	Target       string `json:"target"`
 	LUN          int    `json:"lun"`
+	WWID         string `json:"wwid"`
 	RequireMount bool   `json:"require_mount"`
 }
 
@@ -119,6 +120,7 @@ func (s *Server) handleCreateDatastore(w http.ResponseWriter, r *http.Request) {
 		Portal:       req.Portal,
 		Target:       req.Target,
 		LUN:          req.LUN,
+		WWID:         req.WWID,
 		RequireMount: req.RequireMount,
 	}
 	if err := cfg.Validate(); err != nil {

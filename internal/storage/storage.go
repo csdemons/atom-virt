@@ -46,6 +46,10 @@ type Config struct {
 	Portal string `json:"portal,omitempty"` // host:port of the iSCSI target
 	Target string `json:"target,omitempty"` // IQN of the target
 	LUN    int    `json:"lun,omitempty"`
+	// WWID is the expected LUN identifier (scsi_id / multipath -ll). When set,
+	// the datastore resolves the device through /dev/disk/by-id and refuses to
+	// work if the kernel reports a different device.
+	WWID string `json:"wwid,omitempty"`
 	// RequireMount refuses to use the datastore unless Path is itself a mount
 	// point. Without it a lost NFS/SAN mount goes unnoticed: the directory under
 	// the mount point still exists, so images would be written to the local
@@ -61,6 +65,18 @@ type Status struct {
 	Free    uint64 `json:"free_bytes"`
 	Total   uint64 `json:"total_bytes"`
 	Message string `json:"message,omitempty"`
+	// WWIDResolved is the identifier the kernel reports for the device, and
+	// Paths lists the SCSI paths currently leading to it. Two paths means the
+	// LUN is reachable through more than one portal, which is what MPIO needs.
+	WWIDResolved string   `json:"wwid,omitempty"`
+	Paths        []string `json:"paths,omitempty"`
+}
+
+// WWIDPath is the stable udev link for a LUN identified by its WWID. It survives
+// reordering, which the by-path link does not: the same LUN through another
+// portal gets a different by-path name but the same WWID.
+func WWIDPath(wwid string) string {
+	return filepath.Join("/dev/disk/by-id", "scsi-"+strings.TrimPrefix(wwid, "scsi-"))
 }
 
 // Validate checks the configuration before anything runs.
@@ -102,6 +118,9 @@ type Host interface {
 	Exists(path string) bool
 	MkdirAll(path string) error
 	DiskUsage(path string) (free, total uint64, err error)
+	// Glob lists the paths matching a pattern, used to count the SCSI paths of
+	// one LUN.
+	Glob(pattern string) ([]string, error)
 }
 
 // ExecHost runs commands on the real host.
@@ -124,6 +143,9 @@ func (ExecHost) MkdirAll(path string) error { return os.MkdirAll(path, 0o755) }
 
 // DiskUsage reports free and total bytes for the filesystem holding path.
 func (ExecHost) DiskUsage(path string) (uint64, uint64, error) { return hostinfo.DiskUsage(path) }
+
+// Glob lists paths matching a pattern on the real host.
+func (ExecHost) Glob(pattern string) ([]string, error) { return filepath.Glob(pattern) }
 
 // Manager attaches and detaches datastores.
 type Manager struct {
@@ -189,8 +211,20 @@ func (m *Manager) Status(ctx context.Context, cfg Config) Status {
 			st.Message = "каталог существует, но том не смонтирован: запись пошла бы на локальный диск"
 		}
 	case KindISCSI:
-		st.Device = DevicePath(cfg.Portal, cfg.Target, cfg.LUN)
-		mountedAt := m.mountTarget(ctx, st.Device)
+		device, wwid := m.resolveDevice(ctx, cfg)
+		st.Device = device
+		st.WWIDResolved = wwid
+		st.Paths = m.pathsFor(ctx, cfg)
+
+		if cfg.WWID != "" && wwid != "" && !strings.EqualFold(strings.TrimPrefix(cfg.WWID, "scsi-"), wwid) {
+			st.Message = fmt.Sprintf("устройство %s имеет WWID %s, а ожидался %s", device, wwid, cfg.WWID)
+			break
+		}
+		if !m.host.Exists(device) {
+			st.Message = "LUN не найден по ожидаемому пути"
+			break
+		}
+		mountedAt := m.mountTarget(ctx, device)
 		st.Active = mountedAt != "" && samePath(mountedAt, cfg.Path)
 		switch {
 		case mountedAt == "":
@@ -207,6 +241,76 @@ func (m *Manager) Status(ctx context.Context, cfg Config) Status {
 		}
 	}
 	return st
+}
+
+// resolveDevice returns the device node for the datastore and the WWID the
+// kernel reports for it.
+//
+// With a configured WWID the by-id link is used: it names the LUN, not the
+// path to it, so a replaced cable or a second portal cannot silently point the
+// datastore at a different device.
+func (m *Manager) resolveDevice(ctx context.Context, cfg Config) (device, wwid string) {
+	if cfg.WWID != "" {
+		link := WWIDPath(cfg.WWID)
+		device = link
+		if m.host.Exists(link) {
+			if real, err := m.host.Run(ctx, "readlink", "-f", link); err == nil {
+				if resolved := strings.TrimSpace(string(real)); resolved != "" {
+					device = resolved
+				}
+			}
+		}
+		return device, strings.TrimPrefix(cfg.WWID, "scsi-")
+	}
+
+	byPath := DevicePath(cfg.Portal, cfg.Target, cfg.LUN)
+	if real, err := m.host.Run(ctx, "readlink", "-f", byPath); err == nil {
+		device = strings.TrimSpace(string(real))
+	}
+	if device == "" {
+		device = byPath
+	}
+	return device, m.deviceWWID(ctx, device)
+}
+
+// deviceWWID asks udev for the identifier of a device node.
+func (m *Manager) deviceWWID(ctx context.Context, device string) string {
+	out, err := m.host.Run(ctx, "udevadm", "info", "-q", "property", "-n", device)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if !strings.HasPrefix(line, "ID_WWN=") {
+			continue
+		}
+		return strings.TrimPrefix(strings.TrimSpace(line), "ID_WWN=")
+	}
+	return ""
+}
+
+// pathsFor lists the SCSI paths that currently reach the LUN. More than one
+// means the LUN is reachable through several portals, which is the state MPIO
+// is supposed to be in.
+func (m *Manager) pathsFor(ctx context.Context, cfg Config) []string {
+	if cfg.WWID == "" && cfg.Target == "" {
+		return nil
+	}
+	pattern := fmt.Sprintf("/dev/disk/by-path/ip-*-iscsi-%s-lun-%d", cfg.Target, cfg.LUN)
+	matches, err := m.host.Glob(pattern)
+	if err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(matches))
+	for _, match := range matches {
+		if real, err := m.host.Run(ctx, "readlink", "-f", match); err == nil {
+			if resolved := strings.TrimSpace(string(real)); resolved != "" {
+				out = append(out, resolved)
+				continue
+			}
+		}
+		out = append(out, match)
+	}
+	return out
 }
 
 // samePath compares two paths after following symlinks, because /mnt/san and

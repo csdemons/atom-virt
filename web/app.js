@@ -239,7 +239,7 @@ function renderDatastores() {
         class: "badge " + (d.active ? "running" : "paused"),
         text: d.active ? "подключено" : "не подключено",
       })),
-      el("td", { class: "mono", text: where }),
+      el("td", { class: "mono", text: where + (d.paths && d.paths.length ? "  · путей: " + d.paths.length : "") }),
       el("td", { text: free }),
       el("td", { text: String(d.vms || 0) }),
       actions
@@ -1530,8 +1530,9 @@ function bindForms() {
   importVM.addEventListener("submit", async (event) => {
     event.preventDefault();
     const f = importVM.elements;
+    const background = f["async"].checked;
     try {
-      await api("/vms/import", {
+      await api("/vms/import" + (background ? "?async=1" : ""), {
         method: "POST",
         body: JSON.stringify({
           name: f["name"].value.trim(),
@@ -1543,7 +1544,9 @@ function bindForms() {
           verify: f["verify"].checked,
         }),
       });
-      toast("импортирована: " + f["name"].value.trim());
+      toast(background
+        ? "импорт запущен в фоне: смотрите журнал"
+        : "импортирована: " + f["name"].value.trim());
       importVM.reset();
       importVM.classList.add("hidden");
       await loadAll();
@@ -1624,6 +1627,7 @@ function bindForms() {
       portal: f["portal"].value.trim(),
       target: f["target"].value.trim(),
       lun: Number(f["lun"].value) || 0,
+      wwid: f["wwid"].value.trim(),
       path: f["path"].value.trim(),
       require_mount: f["require_mount"].checked,
     };

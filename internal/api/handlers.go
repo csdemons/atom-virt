@@ -318,6 +318,10 @@ type createVMRequest struct {
 }
 
 func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
+	if err := s.maintenanceBlocks(); err != nil {
+		s.fail(w, err)
+		return
+	}
 	var req createVMRequest
 	if err := decodeJSON(r, &req); err != nil {
 		s.fail(w, err)
@@ -459,6 +463,10 @@ type cloneVMRequest struct {
 // handleCloneVM copies a stopped VM into a new one. The copy is flattened: it
 // inherits the disk contents but none of the parent's snapshots.
 func (s *Server) handleCloneVM(w http.ResponseWriter, r *http.Request, source string) {
+	if err := s.maintenanceBlocks(); err != nil {
+		s.fail(w, err)
+		return
+	}
 	var req cloneVMRequest
 	if err := decodeJSON(r, &req); err != nil {
 		s.fail(w, err)
@@ -616,6 +624,10 @@ func (s *Server) ensureDatastore(ctx context.Context, name string) error {
 
 func (s *Server) handleVMAction(w http.ResponseWriter, r *http.Request, name, action string) {
 	if action == "start" || action == "reboot" {
+		if err := s.maintenanceBlocks(); err != nil {
+			s.fail(w, err)
+			return
+		}
 		if err := s.ensureDatastore(r.Context(), name); err != nil {
 			s.fail(w, err)
 			return

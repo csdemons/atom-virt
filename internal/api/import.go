@@ -41,6 +41,10 @@ func (s *Server) handleImportVM(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, "POST")
 		return
 	}
+	if err := s.maintenanceBlocks(); err != nil {
+		s.fail(w, err)
+		return
+	}
 	var req importVMRequest
 	if err := decodeJSON(r, &req); err != nil {
 		s.fail(w, err)

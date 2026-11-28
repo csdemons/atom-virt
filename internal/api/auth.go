@@ -77,22 +77,30 @@ func capabilityFor(method string, seg []string) auth.Capability {
 	if len(seg) >= 3 && seg[0] == "vms" && seg[2] == "console" {
 		return auth.CapConsole
 	}
+	// Power actions are their own permission: a delegated operator may restart a
+	// machine without being allowed to change its hardware or delete it.
+	if len(seg) >= 3 && seg[0] == "vms" {
+		switch seg[2] {
+		case "start", "stop", "shutdown", "reboot":
+			return auth.CapPower
+		}
+	}
 	if method == http.MethodGet || method == http.MethodHead {
 		return ""
+	}
+	// Destroying things is a separate permission from changing them.
+	if method == http.MethodDelete {
+		return auth.CapDelete
 	}
 	switch seg[0] {
 	case "vms":
 		return auth.CapVMs
-	case "backups":
-		return auth.CapVMs
-	case "schedules":
-		return auth.CapVMs
+	case "backups", "schedules", "datastores":
+		return auth.CapStorage
 	case "templates":
 		return auth.CapTemplates
 	case "networks":
 		return auth.CapNetworks
-	case "datastores":
-		return auth.CapDatastores
 	case "host":
 		return auth.CapHostNet
 	}

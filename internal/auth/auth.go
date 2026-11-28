@@ -53,6 +53,14 @@ const (
 	// CapConsole is separate from read access on purpose: the VNC console is
 	// keyboard and mouse control of the guest, not a view of it.
 	CapConsole Capability = "console:use"
+	// CapPower is start/stop/reboot. Kept apart from editing a machine so a
+	// delegated operator can restart a service without redesigning hardware.
+	CapPower Capability = "vms:power"
+	// CapDelete covers destroying things: machines, templates, networks.
+	CapDelete Capability = "delete"
+	// CapStorage covers datastores, backups and schedules - everything that
+	// touches where the data lives.
+	CapStorage Capability = "storage"
 )
 
 // Allows reports whether the role may use the capability.
@@ -63,7 +71,7 @@ func (r Role) Allows(c Capability) bool {
 	case RoleOperator:
 		// Operators run machines and templates, but do not reshape the host:
 		// networks, datastores and host networking stay with administrators.
-		return c == CapVMs || c == CapTemplates || c == CapConsole
+		return c == CapVMs || c == CapTemplates || c == CapConsole || c == CapPower
 	case RoleViewer:
 		// A viewer may look at the inventory and the metrics, nothing more. No
 		// console: a VNC session is not a read-only view.

@@ -8,16 +8,22 @@ import (
 
 // routeHost serves everything under /api/v1/host.
 func (s *Server) routeHost(w http.ResponseWriter, r *http.Request, seg []string) {
-	if s.net == nil {
-		s.failf(w, http.StatusServiceUnavailable, "unavailable", "host networking is not configured")
-		return
-	}
 	switch {
 	case len(seg) == 1:
 		s.handleHost(w, r)
+	case len(seg) == 2 && seg[1] == "maintenance":
+		s.handleMaintenance(w, r)
 	case len(seg) == 2 && seg[1] == "interfaces":
+		if s.net == nil {
+			s.failf(w, http.StatusServiceUnavailable, "unavailable", "host networking is not configured")
+			return
+		}
 		s.handleInterfaces(w, r)
 	case len(seg) >= 2 && seg[1] == "network":
+		if s.net == nil {
+			s.failf(w, http.StatusServiceUnavailable, "unavailable", "host networking is not configured")
+			return
+		}
 		s.routeHostNetwork(w, r, seg[2:])
 	default:
 		writeError(w, http.StatusNotFound, "not_found", "unknown endpoint")

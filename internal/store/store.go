@@ -137,6 +137,10 @@ type document struct {
 	Users      []User           `json:"users"`
 	Schedules  []Schedule       `json:"schedules"`
 	Tasks      []Task           `json:"tasks"`
+	// Maintenance blocks anything that starts a machine. It lives with the data
+	// so a restart cannot silently lift it.
+	Maintenance       bool   `json:"maintenance,omitempty"`
+	MaintenanceReason string `json:"maintenance_reason,omitempty"`
 }
 
 // Store is a thread-safe metadata store.
@@ -424,6 +428,23 @@ func (s *Store) DeleteUser(name string) error {
 		}
 	}
 	return fmt.Errorf("%w: user %s", ErrNotFound, name)
+}
+
+// SetMaintenance turns maintenance mode on or off and records why.
+func (s *Store) SetMaintenance(on bool, reason string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.doc.Maintenance = on
+	s.doc.MaintenanceReason = reason
+	return s.saveLocked()
+}
+
+// Maintenance reports the current mode and its reason.
+func (s *Store) Maintenance() (bool, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.doc.Maintenance, s.doc.MaintenanceReason
 }
 
 // ListSchedules returns backup schedules sorted by name then id.

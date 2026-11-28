@@ -1038,10 +1038,53 @@ async function loadUpdate() {
   }
 }
 
+// The maintenance mode is a deliberate state, so the panel shows it as a banner
+// rather than a subtle checkbox: while it is on, nothing can be started.
+async function loadMaintenance() {
+  const button = document.getElementById("maint-toggle");
+  if (!button) return;
+  try {
+    const data = await api("/host/maintenance");
+    button.textContent = data.enabled ? "Завершить обслуживание" : "Режим обслуживания";
+    button.classList.toggle("danger", !!data.enabled);
+    if (data.enabled) {
+      const box = document.getElementById("alerts");
+      const note = el("div", { class: "alert warning" },
+        el("strong", { text: "обслуживание: " }),
+        el("span", { text: data.reason || "новые запуски машин запрещены" })
+      );
+      box.append(note);
+      box.classList.remove("hidden");
+    }
+  } catch (e) {
+    /* a viewer cannot read it; nothing to show */
+  }
+}
+
+async function toggleMaintenance() {
+  try {
+    const current = await api("/host/maintenance");
+    let reason = "";
+    if (!current.enabled) {
+      reason = window.prompt("Причина обслуживания (видна в журнале)", "работы на хосте") || "";
+      if (reason === "") return;
+    }
+    await api("/host/maintenance", {
+      method: "POST",
+      body: JSON.stringify({ enabled: !current.enabled, reason: reason }),
+    });
+    toast(current.enabled ? "обслуживание завершено" : "хост в режиме обслуживания");
+    await loadAll();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
 async function loadAll() {
   try {
     await Promise.all([loadHost(), loadVMs(), loadTemplates(), loadNetworks(), loadDatastores(), loadTasks()]);
     await loadAlerts();
+    await loadMaintenance();
     await loadUpdate();
   } catch (e) {
     toast(e.message, true);
@@ -1373,6 +1416,8 @@ async function resizeDisk(vm) {
 }
 
 function bindForms() {
+  const maint = document.getElementById("maint-toggle");
+  if (maint) maint.onclick = () => toggleMaintenance();
   const newVM = document.getElementById("newvm");
   document.getElementById("newvmtoggle").onclick = () => {
     newVM.classList.remove("hidden");

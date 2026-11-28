@@ -1943,6 +1943,102 @@ func TestBackupKeepsAllDisksAndNICs(t *testing.T) {
 	}
 }
 
+// TestMaintenanceMode covers the hour when the host is being worked on: no new
+// starts, and the mode survives a restart because it lives in the metadata.
+func TestMaintenanceMode(t *testing.T) {
+	h := newHarness(t, "")
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "maint-vm", "template": "debian-12",
+	}); code != http.StatusCreated {
+		t.Fatalf("create: want 201, got %d", code)
+	}
+
+	code, body := h.do(t, http.MethodPost, "/api/v1/host/maintenance", map[string]interface{}{
+		"enabled": true, "reason": "замена памяти",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("enable maintenance: want 200, got %d (%v)", code, body)
+	}
+
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/maint-vm/start", nil); code != http.StatusConflict {
+		t.Fatalf("start during maintenance: want 409, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "blocked-vm", "template": "debian-12",
+	}); code != http.StatusConflict {
+		t.Fatalf("create during maintenance: want 409, got %d", code)
+	}
+
+	_, status := h.do(t, http.MethodGet, "/api/v1/host/maintenance", nil)
+	if status["enabled"] != true || status["reason"] != "замена памяти" {
+		t.Fatalf("maintenance state: %v", status)
+	}
+
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/host/maintenance", map[string]interface{}{
+		"enabled": false,
+	}); code != http.StatusOK {
+		t.Fatalf("disable: want 200, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/maint-vm/start", nil); code != http.StatusOK {
+		t.Fatalf("start after maintenance: want 200, got %d", code)
+	}
+}
+
+// TestPermissionsSplit pins the delegated roles: power but not delete, and no
+// storage operations.
+func TestPermissionsSplit(t *testing.T) {
+	h := newHarness(t, "")
+
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "perm-vm", "template": "debian-12",
+	}); code != http.StatusCreated {
+		t.Fatalf("create: want 201, got %d", code)
+	}
+	if code, body := h.do(t, http.MethodPost, "/api/v1/users", map[string]interface{}{
+		"name": "root2", "role": "admin", "password": "admin-pass123",
+	}); code != http.StatusCreated {
+		t.Fatalf("admin: want 201, got %d (%v)", code, body)
+	}
+	login := func(name, password string) string {
+		_, body := h.do(t, http.MethodPost, "/api/v1/auth/login", map[string]interface{}{
+			"username": name, "password": password,
+		})
+		token, _ := body["token"].(string)
+		return token
+	}
+	admin := login("root2", "admin-pass123")
+	for _, u := range []map[string]interface{}{
+		{"name": "oper2", "role": "operator", "password": "operator-pass1"},
+		{"name": "view2", "role": "viewer", "password": "viewer-pass1"},
+	} {
+		if code, body := h.doAs(t, admin, http.MethodPost, "/api/v1/users", u); code != http.StatusCreated {
+			t.Fatalf("create %v: want 201, got %d (%v)", u["name"], code, body)
+		}
+	}
+	oper := login("oper2", "operator-pass1")
+	viewer := login("view2", "viewer-pass1")
+
+	// Power is delegated.
+	if code, _ := h.doAs(t, oper, http.MethodPost, "/api/v1/vms/perm-vm/start", nil); code != http.StatusOK {
+		t.Fatalf("operator start: want 200, got %d", code)
+	}
+	// Deleting is not.
+	if code, _ := h.doAs(t, oper, http.MethodDelete, "/api/v1/vms/perm-vm", nil); code != http.StatusForbidden {
+		t.Fatalf("operator delete: want 403, got %d", code)
+	}
+	// Storage operations are not, but reading them is.
+	if code, _ := h.doAs(t, oper, http.MethodGet, "/api/v1/datastores", nil); code != http.StatusOK {
+		t.Fatalf("operator read datastores: want 200, got %d", code)
+	}
+	if code, _ := h.doAs(t, oper, http.MethodPost, "/api/v1/backups/whatever.tar/restore", nil); code != http.StatusForbidden {
+		t.Fatalf("operator restore: want 403, got %d", code)
+	}
+	// A viewer cannot even power a machine on.
+	if code, _ := h.doAs(t, viewer, http.MethodPost, "/api/v1/vms/perm-vm/reboot", nil); code != http.StatusForbidden {
+		t.Fatalf("viewer reboot: want 403, got %d", code)
+	}
+}
+
 func TestTemplateISO(t *testing.T) {
 	h := newHarness(t, "")
 

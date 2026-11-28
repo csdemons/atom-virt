@@ -24,6 +24,10 @@ const defaultDatastoreWait = 2 * time.Minute
 // starts every flagged domain at the same moment, and "the database before the
 // application server" is the whole point of an ordered boot.
 func (s *Server) RunBootSequence(ctx context.Context) {
+	if on, reason := s.st.Maintenance(); on {
+		log.Printf("автозапуск пропущен: хост в режиме обслуживания (%s)", reason)
+		return
+	}
 	machines := s.st.ListVMs()
 	sort.SliceStable(machines, func(i, j int) bool {
 		if machines[i].StartOrder != machines[j].StartOrder {

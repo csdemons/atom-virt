@@ -23,6 +23,7 @@ import (
 	"atom-virt/internal/netcfg"
 	"atom-virt/internal/storage"
 	"atom-virt/internal/store"
+	"atom-virt/internal/update"
 	"atom-virt/internal/virt"
 	"atom-virt/internal/virt/fake"
 	"atom-virt/internal/virt/libvirt"
@@ -48,6 +49,10 @@ func main() {
 		tlsKey     = flag.String("tls-key", "", "TLS private key for -tls-cert")
 		netRecover = flag.Bool("net-recover", false, "roll back an unconfirmed host network change and exit")
 
+		updateRepo  = flag.String("update-repo", "csdemons/atom-virt", "GitHub repository to check for releases")
+		updateCheck = flag.Bool("update-check", false, "print whether a newer release exists and exit")
+		updateApply = flag.Bool("update", false, "install the newest release and exit (needs root)")
+
 		ldapURL     = flag.String("ldap-url", "", "LDAP/ALD URL, e.g. ldaps://dc1.example.ru:636; empty disables directory login")
 		ldapBase    = flag.String("ldap-base", "", "base DN for the user search, e.g. dc=example,dc=ru")
 		ldapBindDN  = flag.String("ldap-bind-dn", "", "service account DN used for the search")
@@ -58,6 +63,10 @@ func main() {
 		ldapDefault = flag.String("ldap-default-role", "viewer", "role of an authenticated user with no mapped group")
 	)
 	flag.Parse()
+
+	if *updateCheck || *updateApply {
+		os.Exit(runUpdate(*updateApply, *updateRepo, version))
+	}
 
 	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
 	log.SetPrefix("atom-virt: ")
@@ -150,6 +159,7 @@ func main() {
 		Token:           *token,
 		ShutdownTimeout: *shutdownTO,
 		Version:         version,
+		UpdateRepo:      *updateRepo,
 		// Host network changes need CAP_NET_ADMIN; the packaged unit runs as an
 		// ordinary user on purpose, so the panel reports the limitation instead
 		// of failing with a raw ip(8) error.
@@ -220,6 +230,53 @@ func scheme(tls bool) string {
 		return "https"
 	}
 	return "http"
+}
+
+// runUpdate is the command-line half of the updater: it works without libvirt,
+// without the data directory and without the panel, which is what lets a root
+// systemd timer call it.
+func runUpdate(apply bool, repo, current string) int {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+
+	client := update.New(repo)
+	rel, err := client.Latest(ctx)
+	if err != nil {
+		log.Printf("проверка обновлений: %v", err)
+		return 1
+	}
+
+	if update.Compare(rel.Tag, current) <= 0 {
+		log.Printf("установлена последняя версия %s", current)
+		return 0
+	}
+	log.Printf("доступна версия %s (сейчас %s): %s", update.Version(rel.Tag), current, rel.URL)
+
+	if !apply {
+		return 0
+	}
+
+	asset, err := update.PickDeb(rel)
+	if err != nil {
+		log.Printf("обновление: %v", err)
+		return 1
+	}
+	dir := "/var/cache/atom-virt"
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		log.Printf("каталог для загрузки: %v", err)
+		return 1
+	}
+	path, err := client.Download(ctx, asset, dir)
+	if err != nil {
+		log.Printf("скачивание: %v", err)
+		return 1
+	}
+	if err := update.Install(ctx, storage.ExecHost{}, path); err != nil {
+		log.Printf("установка: %v", err)
+		return 1
+	}
+	log.Printf("обновление до %s установлено, сервис перезапущен", update.Version(rel.Tag))
+	return 0
 }
 
 // attachDatastores reconnects iSCSI datastores after a restart. It runs in the

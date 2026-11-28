@@ -21,6 +21,7 @@ import (
 	"atom-virt/internal/netcfg"
 	"atom-virt/internal/storage"
 	"atom-virt/internal/store"
+	"atom-virt/internal/update"
 	"atom-virt/internal/virt"
 )
 
@@ -32,6 +33,8 @@ type Config struct {
 	Token           string
 	ShutdownTimeout time.Duration
 	Version         string
+	// UpdateRepo is the GitHub repository to check for releases ("owner/name").
+	UpdateRepo string
 	// Privileged says whether the process can change host networking: it needs
 	// CAP_NET_ADMIN for `ip link add`, which the packaged unit deliberately
 	// does not grant. Planning stays available either way.
@@ -48,6 +51,7 @@ type Deps struct {
 	Net        *netcfg.Manager
 	Backup     backup.Runner
 	Directory  *auth.LDAP
+	Update     *update.Client
 	// VerifyBootWait shortens the restore test in tests; zero keeps the default.
 	VerifyBootWait time.Duration
 	Web            fs.FS
@@ -55,15 +59,17 @@ type Deps struct {
 
 // Server serves the UI, the REST API and Prometheus metrics.
 type Server struct {
-	cfg       Config
-	hv        virt.Backend
-	st        *store.Store
-	hub       *metrics.Hub
-	ds        *storage.Manager
-	net       *netcfg.Manager
-	backupRun backup.Runner
-	directory *auth.LDAP
-	sessions  *auth.SessionStore
+	cfg          Config
+	hv           virt.Backend
+	st           *store.Store
+	hub          *metrics.Hub
+	ds           *storage.Manager
+	net          *netcfg.Manager
+	backupRun    backup.Runner
+	directory    *auth.LDAP
+	updater      *update.Client
+	updateRunner update.Runner
+	sessions     *auth.SessionStore
 	// verifyBootWait is how long a restored copy must stay running for the
 	// verification to count as passed.
 	verifyBootWait time.Duration
@@ -81,6 +87,11 @@ func New(cfg Config, d Deps) *Server {
 	if runner == nil {
 		runner = storage.ExecHost{}
 	}
+	updater := d.Update
+	if updater == nil && cfg.UpdateRepo != "" {
+		updater = update.New(cfg.UpdateRepo)
+	}
+
 	bootWait := d.VerifyBootWait
 	if bootWait == 0 {
 		bootWait = defaultVerifyBootWait
@@ -94,6 +105,8 @@ func New(cfg Config, d Deps) *Server {
 		net:            d.Net,
 		backupRun:      runner,
 		directory:      d.Directory,
+		updater:        updater,
+		updateRunner:   runner,
 		sessions:       auth.NewSessions(12 * time.Hour),
 		verifyBootWait: bootWait,
 		web:            d.Web,
@@ -188,6 +201,12 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.routeSchedules(w, r, seg)
 	case "alerts":
 		s.handleAlerts(w, r)
+	case "update":
+		if r.Method == http.MethodPost {
+			s.handleUpdateApply(w, r)
+			return
+		}
+		s.handleUpdateCheck(w, r)
 	case "datastores":
 		s.routeDatastores(w, r, seg)
 	case "tasks":

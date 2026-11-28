@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +22,7 @@ import (
 	"atom-virt/internal/netcfg"
 	"atom-virt/internal/storage"
 	"atom-virt/internal/store"
+	"atom-virt/internal/update"
 	"atom-virt/internal/virt"
 	"atom-virt/internal/virt/fake"
 	"atom-virt/web"
@@ -113,10 +115,10 @@ func (r *ldapTestRunner) Run(ctx context.Context, name string, args ...string) (
 }
 
 func newHarness(t *testing.T, token string) *harness {
-	return newHarnessOpts(t, token, nil)
+	return newHarnessOpts(t, token, nil, nil)
 }
 
-func newHarnessOpts(t *testing.T, token string, directory *auth.LDAP) *harness {
+func newHarnessOpts(t *testing.T, token string, directory *auth.LDAP, updater *update.Client) *harness {
 	t.Helper()
 
 	dir := t.TempDir()
@@ -175,6 +177,7 @@ func newHarnessOpts(t *testing.T, token string, directory *auth.LDAP) *harness {
 		Net:            netmgr,
 		Backup:         copyRunner{},
 		Directory:      directory,
+		Update:         updater,
 		VerifyBootWait: time.Millisecond,
 		Web:            web.Assets,
 	})
@@ -1258,7 +1261,7 @@ func TestLDAPLogin(t *testing.T) {
 		DefaultRole: auth.RoleViewer,
 	}, &ldapTestRunner{password: "user-secret"})
 
-	h := newHarnessOpts(t, "", directory)
+	h := newHarnessOpts(t, "", directory, nil)
 
 	// A configured directory alone closes the API.
 	if code, _ := h.do(t, http.MethodGet, "/api/v1/vms", nil); code != http.StatusUnauthorized {
@@ -1666,6 +1669,43 @@ func TestUpdateVMConfig(t *testing.T) {
 		"vcpus": 8,
 	}); code != http.StatusConflict {
 		t.Fatalf("update while running: want 409, got %d", code)
+	}
+}
+
+// TestUpdateCheck covers the "is there a newer release" question the panel
+// asks on every load. The release feed is a local server, so the test never
+// touches GitHub.
+func TestUpdateCheck(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{
+			"tag_name":"v9.9.9",
+			"html_url":"https://example/rel",
+			"body":"release notes",
+			"published_at":"2026-11-28T10:00:00Z",
+			"assets":[{"name":"atom-virt_9.9.9_amd64.deb","browser_download_url":"http://x/deb","size":123}]
+		}`)
+	}))
+	defer srv.Close()
+
+	client := update.New("owner/repo")
+	client.BaseURL = srv.URL
+	client.HTTP = srv.Client()
+
+	h := newHarnessOpts(t, "", nil, client)
+
+	code, body := h.do(t, http.MethodGet, "/api/v1/update", nil)
+	if code != http.StatusOK {
+		t.Fatalf("update check: want 200, got %d", code)
+	}
+	if body["available"] != true {
+		t.Fatalf("a newer tag must be reported as available: %v", body)
+	}
+	if body["latest"] != "9.9.9" {
+		t.Fatalf("latest = %v", body["latest"])
+	}
+	if body["asset"] != "atom-virt_9.9.9_amd64.deb" {
+		t.Fatalf("asset = %v", body["asset"])
 	}
 }
 

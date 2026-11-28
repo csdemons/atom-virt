@@ -1012,10 +1012,34 @@ async function loadTasks() {
   renderTasks(data.tasks || []);
 }
 
+// The panel only reports that a release exists and how to install it: the
+// install itself needs root and restarts the service, so it stays a deliberate
+// action on the host, not a button that can brick a running panel.
+async function loadUpdate() {
+  const badge = document.getElementById("update-badge");
+  if (!badge) return;
+  try {
+    const data = await api("/update");
+    if (!data.available) {
+      badge.classList.add("hidden");
+      return;
+    }
+    badge.textContent = "обновление " + data.latest;
+    badge.classList.remove("hidden");
+    badge.title = "Доступна версия " + data.latest + " (сейчас " + data.current + ").\n" +
+      "Установка: sudo atom-virt -update";
+    badge.onclick = () => toast("Установка: sudo atom-virt -update (сервис перезапустится)");
+    badge.style.cursor = "pointer";
+  } catch (e) {
+    badge.classList.add("hidden");
+  }
+}
+
 async function loadAll() {
   try {
     await Promise.all([loadHost(), loadVMs(), loadTemplates(), loadNetworks(), loadDatastores(), loadTasks()]);
     await loadAlerts();
+    await loadUpdate();
   } catch (e) {
     toast(e.message, true);
   }

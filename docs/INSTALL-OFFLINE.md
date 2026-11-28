@@ -246,7 +246,54 @@ chmod 600 /etc/atom-virt/tls.key && chown atom-virt:atom-virt /etc/atom-virt/tls
 Проверка, что наружу не смотрит лишнее: `ss -lntp | grep atom-virt` — на хосте должен быть
 только `127.0.0.1:8080` (или `:8443` при варианте B).
 
-## 8. Проверка после установки
+## 8. Обновление до нового релиза
+
+Панель сама проверяет GitHub Releases и показывает в шапке значок «обновление X», когда
+появился более новый тег. Установка — отдельное действие, потому что требует root и
+перезапускает сервис:
+
+```sh
+sudo atom-virt -update-check   # только проверить, ничего не менять
+sudo atom-virt -update         # скачать .deb, проверить sha256, установить, перезапустить
+```
+
+Что делает `-update`:
+
+1. запрашивает последний опубликованный релиз репозитория `-update-repo`;
+2. сравнивает версии по числам (`1.10.0` новее `1.9.0`);
+3. скачивает `atom-virt_<версия>_amd64.deb` в `/var/cache/atom-virt`;
+4. сверяет sha256 с тем, что сообщает GitHub, и **удаляет файл при расхождении**;
+5. ставит пакет (`dpkg -i`) и делает `systemctl try-restart atom-virt`.
+
+Автоматическое обновление по таймеру — по желанию; пакет не включает его намеренно:
+
+```ini
+# /etc/systemd/system/atom-virt-update.service
+[Unit]
+Description=atom-virt update
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/atom-virt -update
+```
+
+```ini
+# /etc/systemd/system/atom-virt-update.timer
+[Unit]
+Description=nightly atom-virt update check
+[Timer]
+OnCalendar=daily
+Persistent=true
+[Install]
+WantedBy=timers.target
+```
+
+`systemctl enable --now atom-virt-update.timer`.
+
+Откат: старые `.deb` лежат в релизах GitHub, поэтому `apt install ./atom-virt_<старая>.deb`
+возвращает предыдущую версию. Данные в `/var/lib/atom-virt` обновление не трогает:
+схема `state.json` мигрирует автоматически и только вперёд.
+
+## 9. Проверка после установки
 
 ```sh
 systemctl status atom-virt

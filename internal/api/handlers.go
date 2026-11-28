@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -519,6 +520,10 @@ func (s *Server) handleCloneVM(w http.ResponseWriter, r *http.Request, source st
 
 // handleMakeTemplate turns a stopped VM's disk into a reusable template.
 func (s *Server) handleMakeTemplate(w http.ResponseWriter, r *http.Request, name string) {
+	if err := s.ensureDatastore(r.Context(), name); err != nil {
+		s.fail(w, err)
+		return
+	}
 	var req struct {
 		Name        string `json:"name"`
 		Description string `json:"description"`
@@ -573,7 +578,37 @@ func (s *Server) handleMakeTemplate(w http.ResponseWriter, r *http.Request, name
 	writeJSON(w, http.StatusCreated, tpl)
 }
 
+// ensureDatastore refuses to touch a machine whose datastore is not active.
+// This is the guard against the silent case: an NFS or SAN mount disappears, the
+// directory under the mount point stays, and images would be written to the
+// local filesystem instead of the storage the operator believes is in use.
+func (s *Server) ensureDatastore(ctx context.Context, name string) error {
+	vm, ok := s.st.GetVM(name)
+	if !ok {
+		return nil // no metadata: libvirt is the source of truth, nothing to check
+	}
+	cfg, ok := s.st.GetDatastore(vm.Datastore)
+	if !ok {
+		return nil
+	}
+	if st := s.ds.Status(ctx, cfg); !st.Active {
+		msg := st.Message
+		if msg == "" {
+			msg = "датастор не подключён"
+		}
+		return fmt.Errorf("%w: датастор %s недоступен: %s", virt.ErrInvalidState, cfg.Name, msg)
+	}
+	return nil
+}
+
 func (s *Server) handleVMAction(w http.ResponseWriter, r *http.Request, name, action string) {
+	if action == "start" || action == "reboot" {
+		if err := s.ensureDatastore(r.Context(), name); err != nil {
+			s.fail(w, err)
+			return
+		}
+	}
+	_ = action
 	task := s.startTask(r, "vm."+action, name)
 
 	var err error
@@ -650,6 +685,10 @@ func (s *Server) handleListSnapshots(w http.ResponseWriter, r *http.Request, nam
 }
 
 func (s *Server) handleCreateSnapshot(w http.ResponseWriter, r *http.Request, name string) {
+	if err := s.ensureDatastore(r.Context(), name); err != nil {
+		s.fail(w, err)
+		return
+	}
 	var req struct {
 		Name    string `json:"name"`
 		Memory  *bool  `json:"memory"`

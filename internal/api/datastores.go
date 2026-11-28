@@ -82,12 +82,13 @@ func (s *Server) handleListDatastores(w http.ResponseWriter, r *http.Request) {
 }
 
 type createDatastoreRequest struct {
-	Name   string `json:"name"`
-	Kind   string `json:"kind"`
-	Path   string `json:"path"`
-	Portal string `json:"portal"`
-	Target string `json:"target"`
-	LUN    int    `json:"lun"`
+	Name         string `json:"name"`
+	Kind         string `json:"kind"`
+	Path         string `json:"path"`
+	Portal       string `json:"portal"`
+	Target       string `json:"target"`
+	LUN          int    `json:"lun"`
+	RequireMount bool   `json:"require_mount"`
 }
 
 func (s *Server) handleCreateDatastore(w http.ResponseWriter, r *http.Request) {
@@ -112,12 +113,13 @@ func (s *Server) handleCreateDatastore(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cfg := storage.Config{
-		Name:   req.Name,
-		Kind:   req.Kind,
-		Path:   req.Path,
-		Portal: req.Portal,
-		Target: req.Target,
-		LUN:    req.LUN,
+		Name:         req.Name,
+		Kind:         req.Kind,
+		Path:         req.Path,
+		Portal:       req.Portal,
+		Target:       req.Target,
+		LUN:          req.LUN,
+		RequireMount: req.RequireMount,
 	}
 	if err := cfg.Validate(); err != nil {
 		s.fail(w, err)

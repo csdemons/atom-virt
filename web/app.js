@@ -1011,8 +1011,31 @@ async function loadTasks() {
 async function loadAll() {
   try {
     await Promise.all([loadHost(), loadVMs(), loadTemplates(), loadNetworks(), loadDatastores(), loadTasks()]);
+    await loadAlerts();
   } catch (e) {
     toast(e.message, true);
+  }
+}
+
+// Alerts are computed by the server; the panel only shows them. Anything
+// critical is worth a strip above the dashboard, because a lost datastore or a
+// full backup target is exactly what an operator must not discover later.
+async function loadAlerts() {
+  const box = document.getElementById("alerts");
+  if (!box) return;
+  try {
+    const data = await api("/alerts");
+    const list = data.alerts || [];
+    box.replaceChildren();
+    box.classList.toggle("hidden", list.length === 0);
+    for (const a of list) {
+      box.append(el("div", { class: "alert " + (a.level === "critical" ? "critical" : "warning") },
+        el("strong", { text: a.kind + " · " + a.target + ": " }),
+        el("span", { text: a.message })
+      ));
+    }
+  } catch (e) {
+    box.classList.add("hidden");
   }
 }
 
@@ -1374,6 +1397,7 @@ function bindForms() {
       target: f["target"].value.trim(),
       lun: Number(f["lun"].value) || 0,
       path: f["path"].value.trim(),
+      require_mount: f["require_mount"].checked,
     };
     try {
       await api("/datastores", { method: "POST", body: JSON.stringify(payload) });

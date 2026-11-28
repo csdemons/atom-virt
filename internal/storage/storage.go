@@ -46,6 +46,11 @@ type Config struct {
 	Portal string `json:"portal,omitempty"` // host:port of the iSCSI target
 	Target string `json:"target,omitempty"` // IQN of the target
 	LUN    int    `json:"lun,omitempty"`
+	// RequireMount refuses to use the datastore unless Path is itself a mount
+	// point. Without it a lost NFS/SAN mount goes unnoticed: the directory under
+	// the mount point still exists, so images would be written to the local
+	// filesystem and the operator would only find out on reboot.
+	RequireMount bool `json:"require_mount,omitempty"`
 }
 
 // Status is the runtime view: is it mounted, where, how much space.
@@ -179,6 +184,10 @@ func (m *Manager) Status(ctx context.Context, cfg Config) Status {
 	switch cfg.Kind {
 	case KindDir:
 		st.Active = m.host.Exists(cfg.Path)
+		if st.Active && cfg.RequireMount && !m.isMountPoint(ctx, cfg.Path) {
+			st.Active = false
+			st.Message = "каталог существует, но том не смонтирован: запись пошла бы на локальный диск"
+		}
 	case KindISCSI:
 		st.Device = DevicePath(cfg.Portal, cfg.Target, cfg.LUN)
 		st.Active = m.mountTarget(ctx, st.Device) != ""
@@ -191,9 +200,25 @@ func (m *Manager) Status(ctx context.Context, cfg Config) Status {
 	return st
 }
 
+// isMountPoint asks findmnt rather than comparing device numbers: it answers
+// the same question for bind mounts and network filesystems.
+func (m *Manager) isMountPoint(ctx context.Context, path string) bool {
+	out, err := m.host.Run(ctx, "findmnt", "-n", "-o", "TARGET", "--target", path)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(out)) != ""
+}
+
 func (m *Manager) attachDir(ctx context.Context, cfg Config) (Status, error) {
 	if err := m.host.MkdirAll(cfg.Path); err != nil {
 		return Status{}, fmt.Errorf("create %s: %w", cfg.Path, err)
+	}
+	if cfg.RequireMount && !m.isMountPoint(ctx, cfg.Path) {
+		// Attaching an unmounted target would look successful and then write
+		// images into the directory underneath it.
+		return Status{}, fmt.Errorf("%w: %s не является точкой монтирования; смонтируйте том и повторите",
+			ErrInvalid, cfg.Path)
 	}
 	st := m.Status(ctx, cfg)
 	st.Active = true

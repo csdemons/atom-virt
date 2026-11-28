@@ -120,6 +120,7 @@
         <label>Target IQN<input name="target" placeholder="iqn.2005-10.org.freenas.ctl:kvm"></label>
         <label>LUN<input name="lun" type="number" min="0" value="0"></label>
         <label>Точка монтирования<input name="path" placeholder="по умолчанию — в каталоге данных"></label>
+        <label class="inline"><input type="checkbox" name="require_mount"> требовать точку монтирования</label>
       </div>
       <div class="row end">
         <button type="button" class="ghost" id="newdscancel">Отмена</button>
@@ -259,6 +260,7 @@
   </section>
 
   <section id="tab-host" class="hidden">
+    <div id="alerts" class="alerts hidden"></div>
     <div class="row">
       <h2>Хост</h2>
       <span class="badge" id="stream-state">нет связи</span>

@@ -201,6 +201,64 @@ func TestDetachISCSI(t *testing.T) {
 	}
 }
 
+// TestRequireMountCatchesLostMount covers the silent failure: the NFS or SAN
+// mount disappears, the directory under the mount point stays, and without this
+// check images are written to the local disk while the panel shows the datastore
+// as healthy.
+func TestRequireMountCatchesLostMount(t *testing.T) {
+	ctx := context.Background()
+	path := "/mnt/san"
+
+	host := &fakeHost{
+		exists: map[string]bool{path: true},
+		respond: func(name string, args []string) (string, error) {
+			if name == "findmnt" {
+				return "", nil // nothing mounted
+			}
+			return "", nil
+		},
+	}
+	m := New(host)
+	cfg := Config{Name: "san", Kind: KindDir, Path: path, RequireMount: true}
+
+	st := m.Status(ctx, cfg)
+	if st.Active {
+		t.Fatal("a plain directory under a lost mount must not count as an active datastore")
+	}
+	if !strings.Contains(st.Message, "не смонтирован") {
+		t.Fatalf("the reason must say so, got %q", st.Message)
+	}
+	if _, err := m.Attach(ctx, cfg); err == nil {
+		t.Fatal("attaching an unmounted target must fail")
+	}
+
+	// With the mount present the same datastore is fine.
+	host.respond = func(name string, args []string) (string, error) {
+		if name == "findmnt" {
+			return path + "\n", nil
+		}
+		return "", nil
+	}
+	if st := m.Status(ctx, cfg); !st.Active {
+		t.Fatalf("a mounted target must be active: %+v", st)
+	}
+}
+
+func TestDirWithoutRequireMount(t *testing.T) {
+	ctx := context.Background()
+	path := "/var/lib/atom-virt/disks"
+	host := &fakeHost{exists: map[string]bool{path: true}}
+	m := New(host)
+
+	st := m.Status(ctx, Config{Name: "local", Kind: KindDir, Path: path})
+	if !st.Active {
+		t.Fatal("a plain directory datastore stays allowed")
+	}
+	if host.called("findmnt") {
+		t.Fatal("no mount check is needed unless the datastore asks for it")
+	}
+}
+
 func TestAttachDir(t *testing.T) {
 	cfg := Config{Name: "local", Kind: KindDir, Path: "/var/lib/atom-virt/disks"}
 	host := &fakeHost{exists: map[string]bool{cfg.Path: true}}

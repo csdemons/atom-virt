@@ -186,6 +186,8 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.routeBackups(w, r, seg)
 	case "schedules":
 		s.routeSchedules(w, r, seg)
+	case "alerts":
+		s.handleAlerts(w, r)
 	case "datastores":
 		s.routeDatastores(w, r, seg)
 	case "tasks":

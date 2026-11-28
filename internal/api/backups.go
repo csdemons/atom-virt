@@ -132,6 +132,9 @@ func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request) {
 // backupVM archives one machine. It is shared by the HTTP handler and the
 // scheduler, so both take exactly the same checks.
 func (s *Server) backupVM(ctx context.Context, name, actor string) (backup.Archive, error) {
+	if err := s.ensureDatastore(ctx, name); err != nil {
+		return backup.Archive{}, err
+	}
 	d, err := s.hv.Get(ctx, name)
 	if err != nil {
 		return backup.Archive{}, err

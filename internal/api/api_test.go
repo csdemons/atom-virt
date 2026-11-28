@@ -1540,6 +1540,41 @@ func TestRestoreKeepsFirmware(t *testing.T) {
 	}
 }
 
+// TestDatastoreRequireMount covers the silent data-loss path: an NFS or SAN
+// mount disappears, the directory stays, and images would be written to the
+// local disk. On this test host nothing is mounted at the new path, which is
+// exactly the situation the flag exists for.
+func TestDatastoreRequireMount(t *testing.T) {
+	h := newHarness(t, "")
+	path := filepath.Join(h.dir, "san")
+
+	code, body := h.do(t, http.MethodPost, "/api/v1/datastores", map[string]interface{}{
+		"name": "san", "kind": "dir", "path": path, "require_mount": true,
+	})
+	if code == http.StatusCreated {
+		t.Fatalf("an unmounted target must be refused: %v", body)
+	}
+
+	// Without the flag a plain directory is still a valid datastore.
+	if code, body := h.do(t, http.MethodPost, "/api/v1/datastores", map[string]interface{}{
+		"name": "plain", "kind": "dir", "path": filepath.Join(h.dir, "plain"),
+	}); code != http.StatusCreated {
+		t.Fatalf("plain directory datastore: want 201, got %d (%v)", code, body)
+	}
+}
+
+func TestAlertsEndpoint(t *testing.T) {
+	h := newHarness(t, "")
+
+	code, body := h.do(t, http.MethodGet, "/api/v1/alerts", nil)
+	if code != http.StatusOK {
+		t.Fatalf("alerts: want 200, got %d", code)
+	}
+	if _, ok := body["alerts"]; !ok {
+		t.Fatalf("the response has no alerts list: %v", body)
+	}
+}
+
 func TestTemplateISO(t *testing.T) {
 	h := newHarness(t, "")
 

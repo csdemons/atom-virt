@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"atom-virt/internal/backup"
+	"atom-virt/internal/helper"
 	"atom-virt/internal/hostinfo"
 	"atom-virt/internal/store"
 	"atom-virt/internal/virt"
@@ -504,17 +505,34 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request, fil
 		return
 	}
 
-	// UEFI variables and TPM state are restored best-effort: their directories
-	// belong to root, so without privileges the machine still works but starts
-	// with a fresh NVRAM. Say so instead of hiding it.
+	// UEFI variables and TPM state are restored through the privileged helper
+	// when it is running; without it the machine still works but starts with a
+	// fresh NVRAM, and that has to be said out loud.
 	var warnings []string
+	useHelper := s.helper != nil && s.helper.Available()
 	if payload.NVRAM != "" {
-		if err := copyInto(payload.NVRAM, libvirtNVRAMPath(name)); err != nil {
+		var err error
+		if useHelper {
+			err = s.helper.Call(r.Context(), helper.Request{
+				Op: helper.OpCopyFile, Src: payload.NVRAM, Dst: libvirtNVRAMPath(name),
+			})
+		} else {
+			err = copyInto(payload.NVRAM, libvirtNVRAMPath(name))
+		}
+		if err != nil {
 			warnings = append(warnings, "NVRAM не восстановлен: "+err.Error())
 		}
 	}
 	if payload.TPMDir != "" {
-		if err := copyDirInto(payload.TPMDir, libvirtTPMDir(d.UUID)); err != nil {
+		var err error
+		if useHelper {
+			err = s.helper.Call(r.Context(), helper.Request{
+				Op: helper.OpCopyDir, Src: payload.TPMDir, Dst: libvirtTPMDir(d.UUID),
+			})
+		} else {
+			err = copyDirInto(payload.TPMDir, libvirtTPMDir(d.UUID))
+		}
+		if err != nil {
 			warnings = append(warnings, "состояние vTPM не восстановлено: "+err.Error())
 		}
 	}

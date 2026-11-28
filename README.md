@@ -689,6 +689,39 @@ curl -X POST -H "Authorization: Bearer $T" http://host:8080/api/v1/tasks/<id>/ca
 отвечает результатом. Импорт из формы панели идёт синхронно; фоновый режим для него есть в
 API, но в интерфейсе кнопки пока нет.
 
+## Привилегированный помощник
+
+Панель работает без root, но две операции без него невозможны: запись в каталоги
+`/var/lib/libvirt/qemu/nvram` и `/var/lib/libvirt/swtpm` (UEFI NVRAM и состояние vTPM), и
+подключение iSCSI (`iscsiadm` + `mount`). Для них есть отдельная служба
+`atom-virt-helper.service` — root, unix-сокет `/run/atom-virt/helper.sock`, фиксированный
+список операций:
+
+| Операция | Что делает |
+|---|---|
+| `copy_file` | копирует файл в `.../qemu/nvram` |
+| `copy_dir` | копирует каталог в `.../swtpm` |
+| `iscsi_attach` | discovery, login, ожидание by-path, mount |
+| `iscsi_detach` | umount, logout |
+
+Это не оболочка: путь назначения проверяется на принадлежность разрешённым корням
+(`/var/lib/libvirt/qemu/nvram`, `/var/lib/libvirt/swtpm`), всё остальное отвергается до
+копирования. Неизвестная операция — ошибка. Сокет доступен только группе `atom-virt`.
+
+Как это меняет поведение:
+
+- восстановление копии пишет NVRAM и vTPM **через помощника**; если его нет — работает как
+  раньше, но в ответе будет предупреждение;
+- `POST /api/v1/datastores` с `kind: iscsi` больше не отвечает 501: панель подключает LUN
+  сама через помощника. Без помощника — прежний отказ с инструкцией.
+
+Проверка, что служба жива:
+
+```sh
+systemctl status atom-virt-helper
+ls -l /run/atom-virt/helper.sock     # srw-rw---- root atom-virt
+```
+
 ## AppArmor
 
 Профиль libvirt пускает QEMU только в `/var/lib/libvirt/images`. Датастор в другом месте

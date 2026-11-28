@@ -1,8 +1,10 @@
 package api
 
 import (
+	"context"
 	"net/http"
 
+	"atom-virt/internal/helper"
 	"atom-virt/internal/storage"
 )
 
@@ -54,7 +56,7 @@ func (s *Server) handleAttachDatastore(w http.ResponseWriter, r *http.Request, n
 		return
 	}
 	task := s.startTask(r, "datastore.attach", name)
-	status, err := s.ds.Attach(r.Context(), cfg)
+	status, err := s.attachDatastore(r.Context(), cfg)
 	if err != nil {
 		s.finishTask(task, err)
 		s.fail(w, err)
@@ -92,6 +94,47 @@ type createDatastoreRequest struct {
 	RequireMount bool   `json:"require_mount"`
 }
 
+// helperAvailable reports whether the privileged service is listening.
+func (s *Server) helperAvailable() bool {
+	return s.helper != nil && s.helper.Available()
+}
+
+// attachDatastore attaches through the manager, or through the privileged
+// helper when the panel itself may not run iscsiadm and mount.
+func (s *Server) attachDatastore(ctx context.Context, cfg storage.Config) (storage.Status, error) {
+	if cfg.Kind == storage.KindISCSI && !s.cfg.Privileged && s.helperAvailable() {
+		mount := cfg.Path
+		if mount == "" {
+			mount = storage.DefaultMountPoint(s.cfg.DataDir, cfg.Name)
+		}
+		if err := s.helper.Call(ctx, helper.Request{
+			Op:     helper.OpISCSIAttach,
+			Portal: cfg.Portal,
+			Target: cfg.Target,
+			LUN:    cfg.LUN,
+			Mount:  mount,
+		}); err != nil {
+			return storage.Status{}, err
+		}
+		// The helper did the privileged part; the manager just reports state.
+		return s.ds.Status(ctx, cfg), nil
+	}
+	return s.ds.Attach(ctx, cfg)
+}
+
+// detachDatastore is the counterpart: umount and logout need root as well.
+func (s *Server) detachDatastore(ctx context.Context, cfg storage.Config) error {
+	if cfg.Kind == storage.KindISCSI && !s.cfg.Privileged && s.helperAvailable() {
+		return s.helper.Call(ctx, helper.Request{
+			Op:     helper.OpISCSIDetach,
+			Portal: cfg.Portal,
+			Target: cfg.Target,
+			Mount:  cfg.Path,
+		})
+	}
+	return s.ds.Detach(ctx, cfg)
+}
+
 func (s *Server) handleCreateDatastore(w http.ResponseWriter, r *http.Request) {
 	var req createDatastoreRequest
 	if err := decodeJSON(r, &req); err != nil {
@@ -102,11 +145,12 @@ func (s *Server) handleCreateDatastore(w http.ResponseWriter, r *http.Request) {
 		req.Kind = storage.KindISCSI
 	}
 	// Attaching an iSCSI LUN runs iscsiadm and mounts a filesystem: root-only.
-	// A directory datastore is just a path and needs no privileges.
-	if req.Kind == storage.KindISCSI && !s.cfg.Privileged {
+	// The privileged helper does exactly that, so with it running the panel can
+	// attach a LUN itself; without it the operator is told what to do instead.
+	if req.Kind == storage.KindISCSI && !s.cfg.Privileged && !s.helperAvailable() {
 		s.failf(w, http.StatusNotImplemented, "not_implemented",
-			"подключение iSCSI требует прав root: подключите LUN средствами ОС "+
-				"и укажите каталог как datastore типа dir")
+			"подключение iSCSI требует либо привилегированного помощника (atom-virt-helper), "+
+				"либо ручного подключения LUN средствами ОС с регистрацией каталога как datastore типа dir")
 		return
 	}
 	if req.Kind == storage.KindISCSI && req.Path == "" {
@@ -133,7 +177,7 @@ func (s *Server) handleCreateDatastore(w http.ResponseWriter, r *http.Request) {
 	}
 
 	task := s.startTask(r, "datastore.create", cfg.Name)
-	status, err := s.ds.Attach(r.Context(), cfg)
+	status, err := s.attachDatastore(r.Context(), cfg)
 	if err != nil {
 		s.finishTask(task, err)
 		s.fail(w, err)
@@ -166,7 +210,7 @@ func (s *Server) handleDeleteDatastore(w http.ResponseWriter, r *http.Request, n
 	}
 
 	task := s.startTask(r, "datastore.delete", name)
-	if err := s.ds.Detach(r.Context(), cfg); err != nil {
+	if err := s.detachDatastore(r.Context(), cfg); err != nil {
 		s.finishTask(task, err)
 		s.fail(w, err)
 		return

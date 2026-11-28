@@ -1,0 +1,32 @@
+[Unit]
+Description=atom-virt - privileged helper (NVRAM, TPM, iSCSI)
+Documentation=file:/usr/local/share/doc/atom-virt/README.md
+After=libvirtd.service network-online.target
+Wants=network-online.target
+
+# The only privileged part of Atom Virt: a unix socket with a fixed list of
+# operations. The panel runs unprivileged and cannot do these two things itself.
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/atom-virt -helper -helper-socket /run/atom-virt/helper.sock
+Restart=on-failure
+RestartSec=5
+
+# The socket lives in RuntimeDirectory, which systemd removes on stop. The group
+# is the panel's account, so only it can connect.
+RuntimeDirectory=atom-virt
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=no
+Group=atom-virt
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/libvirt/qemu/nvram
+ReadWritePaths=/var/lib/libvirt/swtpm
+ReadWritePaths=/run/atom-virt
+
+[Install]
+WantedBy=multi-user.target

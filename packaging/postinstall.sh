@@ -49,6 +49,9 @@ if [ -d /run/systemd/system ]; then
     # The guard rolls back an unconfirmed host network change when the panel is
     # down; it has to live outside the panel for that.
     systemctl enable --now atom-virt-netguard.timer >/dev/null 2>&1 || true
+    # The helper is optional: without it NVRAM/TPM restore and iSCSI attach are
+    # reported as unavailable rather than failing halfway.
+    systemctl enable --now atom-virt-helper.service >/dev/null 2>&1 || true
 fi
 
 cat <<'EOF'

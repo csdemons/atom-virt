@@ -39,6 +39,10 @@ contents:
     dst: /lib/systemd/system/atom-virt.service
     file_info:
       mode: 0644
+  - src: ./deploy/atom-virt-helper.service
+    dst: /lib/systemd/system/atom-virt-helper.service
+    file_info:
+      mode: 0644
   - src: ./deploy/atom-virt-netguard.service
     dst: /lib/systemd/system/atom-virt-netguard.service
     file_info:

@@ -17,6 +17,7 @@ import (
 
 	"atom-virt/internal/auth"
 	"atom-virt/internal/backup"
+	"atom-virt/internal/helper"
 	"atom-virt/internal/metrics"
 	"atom-virt/internal/netcfg"
 	"atom-virt/internal/storage"
@@ -52,6 +53,8 @@ type Deps struct {
 	Backup     backup.Runner
 	Directory  *auth.LDAP
 	Update     *update.Client
+	// Helper is the privileged service; nil means "not available".
+	Helper *helper.Client
 	// DatastoreWait is how long the boot sequence waits for a datastore; zero
 	// keeps the default of two minutes.
 	DatastoreWait time.Duration
@@ -78,6 +81,7 @@ type Server struct {
 	// verification to count as passed.
 	verifyBootWait time.Duration
 	jobs           *jobs
+	helper         *helper.Client
 	web            fs.FS
 	started        time.Time
 	reqs           int64
@@ -118,6 +122,7 @@ func New(cfg Config, d Deps) *Server {
 		web:            d.Web,
 		started:        time.Now(),
 		jobs:           newJobs(),
+		helper:         d.Helper,
 	}
 }
 

@@ -14,12 +14,15 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
 	"atom-virt/internal/api"
 	"atom-virt/internal/auth"
+	"atom-virt/internal/helper"
 	"atom-virt/internal/metrics"
 	"atom-virt/internal/netcfg"
 	"atom-virt/internal/storage"
@@ -51,10 +54,12 @@ func main() {
 		tlsKey     = flag.String("tls-key", "", "TLS private key for -tls-cert")
 		netRecover = flag.Bool("net-recover", false, "roll back an unconfirmed host network change and exit")
 
-		updateRepo  = flag.String("update-repo", "csdemons/atom-virt", "GitHub repository to check for releases")
-		updateCheck = flag.Bool("update-check", false, "print whether a newer release exists and exit")
-		updateApply = flag.Bool("update", false, "install the newest release and exit (needs root)")
-		stopGuests  = flag.String("stop-guests", "auto", "stop guests on shutdown: auto (only on host shutdown), always, never")
+		updateRepo   = flag.String("update-repo", "csdemons/atom-virt", "GitHub repository to check for releases")
+		updateCheck  = flag.Bool("update-check", false, "print whether a newer release exists and exit")
+		updateApply  = flag.Bool("update", false, "install the newest release and exit (needs root)")
+		stopGuests   = flag.String("stop-guests", "auto", "stop guests on shutdown: auto (only on host shutdown), always, never")
+		helperSocket = flag.String("helper-socket", "/run/atom-virt/helper.sock", "unix socket of the privileged helper")
+		helperMode   = flag.Bool("helper", false, "run as the privileged helper (root) and exit")
 
 		ldapURL     = flag.String("ldap-url", "", "LDAP/ALD URL, e.g. ldaps://dc1.example.ru:636; empty disables directory login")
 		ldapBase    = flag.String("ldap-base", "", "base DN for the user search, e.g. dc=example,dc=ru")
@@ -67,6 +72,9 @@ func main() {
 	)
 	flag.Parse()
 
+	if *helperMode {
+		os.Exit(runHelper(*helperSocket))
+	}
 	if *updateCheck || *updateApply {
 		os.Exit(runUpdate(*updateApply, *updateRepo, version))
 	}
@@ -182,6 +190,7 @@ func main() {
 		Storage:    dsm,
 		Net:        netmgr,
 		Directory:  directory,
+		Helper:     helper.NewClient(*helperSocket),
 		Web:        web.Assets,
 	})
 
@@ -263,6 +272,28 @@ func main() {
 		}
 	}
 	log.Printf("stopped")
+}
+
+// runHelper is the privileged half: a narrow service on a unix socket that does
+// only the two things the panel cannot do as an ordinary user.
+func runHelper(socket string) int {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+
+	gid := -1
+	if g, err := user.LookupGroup("atom-virt"); err == nil {
+		if n, err := strconv.Atoi(g.Gid); err == nil {
+			gid = n
+		}
+	}
+
+	srv := &helper.Server{Run: storage.ExecHost{}}
+	log.Printf("helper: слушаю %s", socket)
+	if err := helper.Serve(ctx, socket, srv, gid); err != nil {
+		log.Printf("helper: %v", err)
+		return 1
+	}
+	return 0
 }
 
 // stopsGuests decides whether SIGTERM means "the host is going down" or "the

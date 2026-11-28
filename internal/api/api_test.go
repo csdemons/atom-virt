@@ -1,0 +1,1408 @@
+package api_test
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"atom-virt/internal/api"
+	"atom-virt/internal/auth"
+	"atom-virt/internal/metrics"
+	"atom-virt/internal/netcfg"
+	"atom-virt/internal/storage"
+	"atom-virt/internal/store"
+	"atom-virt/internal/virt/fake"
+	"atom-virt/web"
+)
+
+type harness struct {
+	server *httptest.Server
+	dir    string
+	hub    *metrics.Hub
+}
+
+// ipRunner answers the two read-only ip commands and accepts everything else,
+// so host networking can be exercised without root or a real kernel.
+type ipRunner struct{ log []string }
+
+func (r *ipRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	r.log = append(r.log, name+" "+strings.Join(args, " "))
+	if name == "ip" && len(args) >= 2 && args[0] == "-j" && args[1] == "addr" {
+		return []byte(`[
+		 {"ifname":"eno1","operstate":"UP","address":"aa:bb:cc:00:00:01","addr_info":[{"family":"inet","local":"10.0.0.10","prefixlen":24}]},
+		 {"ifname":"eno2","operstate":"UP","address":"aa:bb:cc:00:00:02"}
+		]`), nil
+	}
+	if name == "ip" && len(args) >= 3 && args[0] == "-j" && args[1] == "route" {
+		return []byte(`[{"dst":"default","gateway":"10.0.0.1","dev":"eno1"}]`), nil
+	}
+	return nil, nil
+}
+
+// copyRunner stands in for qemu-img on a machine that has none: it copies the
+// source file to the destination the same way a flattening convert would.
+type copyRunner struct{}
+
+func (copyRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if len(args) == 0 {
+		return nil, errTestRunner
+	}
+	// qemu-img check <path>: our fake images are bytes, but the call has to be
+	// answered or verification would always fail.
+	if args[0] == "check" {
+		return nil, nil
+	}
+	if len(args) < 2 {
+		return nil, errTestRunner
+	}
+	src, dst := args[len(args)-2], args[len(args)-1]
+	raw, err := os.ReadFile(src)
+	if err != nil {
+		return nil, err
+	}
+	return nil, os.WriteFile(dst, raw, 0o644)
+}
+
+var errTestRunner = errors.New("copy runner: unexpected command")
+
+// ldapTestRunner answers ldapsearch and ldapwhoami for the login tests.
+type ldapTestRunner struct{ password string }
+
+func (r *ldapTestRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	switch name {
+	case "ldapsearch":
+		return []byte("dn: CN=Ivan Petrov,OU=People,DC=example,DC=ru\n" +
+			"memberOf: CN=atom-virt-admins,OU=Groups,DC=example,DC=ru\n"), nil
+	case "ldapwhoami":
+		file := ""
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == "-y" {
+				file = args[i+1]
+			}
+		}
+		if file == "" {
+			return nil, errTestRunner
+		}
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(string(raw)) != r.password {
+			return nil, errors.New("invalid credentials")
+		}
+		return []byte("u:dn"), nil
+	}
+	return nil, errTestRunner
+}
+
+func newHarness(t *testing.T, token string) *harness {
+	return newHarnessOpts(t, token, nil)
+}
+
+func newHarnessOpts(t *testing.T, token string, directory *auth.LDAP) *harness {
+	t.Helper()
+
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "disks"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	base := filepath.Join(dir, "base.qcow2")
+	if err := os.WriteFile(base, []byte("not a real image"), 0o644); err != nil {
+		t.Fatalf("write base image: %v", err)
+	}
+	if err := st.PutTemplate(store.Template{
+		Name: "debian-12", BaseImage: base, Format: "qcow2",
+		MemoryMiB: 1024, VCPUs: 2, DiskGiB: 5,
+	}); err != nil {
+		t.Fatalf("put template: %v", err)
+	}
+
+	hub := metrics.NewHub()
+	hub.Publish(metrics.Sample{
+		Time:       time.Now().UTC(),
+		CPUPercent: 12.5,
+		MemTotal:   1 << 30,
+		MemUsed:    1 << 29,
+		VMs:        []metrics.VMSample{{Name: "demo", State: "running"}},
+	})
+
+	dsm := storage.New(nil)
+	local := storage.Config{Name: "local", Kind: storage.KindDir, Path: filepath.Join(dir, "disks")}
+	if _, err := dsm.Attach(context.Background(), local); err != nil {
+		t.Fatalf("local datastore: %v", err)
+	}
+	if err := st.PutDatastore(local); err != nil {
+		t.Fatalf("record datastore: %v", err)
+	}
+
+	netmgr := netcfg.New(&ipRunner{}, dir, filepath.Join(dir, "interfaces.atom-virt"), time.Minute)
+
+	srv := api.New(api.Config{
+		NodeName:        "test-node",
+		DataDir:         dir,
+		Token:           token,
+		ShutdownTimeout: 2 * time.Second,
+		Version:         "test",
+	}, api.Deps{
+		Hypervisor:     fake.New(),
+		Store:          st,
+		Hub:            hub,
+		Storage:        dsm,
+		Net:            netmgr,
+		Backup:         copyRunner{},
+		Directory:      directory,
+		VerifyBootWait: time.Millisecond,
+		Web:            web.Assets,
+	})
+
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+	return &harness{server: ts, dir: dir, hub: hub}
+}
+
+func (h *harness) do(t *testing.T, method, path string, body interface{}) (int, map[string]interface{}) {
+	return h.doAs(t, "", method, path, body)
+}
+
+func (h *harness) doAs(t *testing.T, token, method, path string, body interface{}) (int, map[string]interface{}) {
+	t.Helper()
+
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		reader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequest(method, h.server.URL+path, reader)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do %s %s: %v", method, path, err)
+	}
+	defer res.Body.Close()
+
+	raw, _ := io.ReadAll(res.Body)
+	out := map[string]interface{}{}
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &out)
+	}
+	return res.StatusCode, out
+}
+
+func TestVMLifecycle(t *testing.T) {
+	h := newHarness(t, "")
+
+	code, created := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name":     "web-01",
+		"template": "debian-12",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create: want 201, got %d (%v)", code, created)
+	}
+	if created["state"] != "shutoff" {
+		t.Fatalf("a new vm must be shut off, got %v", created["state"])
+	}
+	if created["memory_mib"] != float64(1024) || created["vcpus"] != float64(2) {
+		t.Fatalf("template defaults were not applied: %v", created)
+	}
+	if _, err := os.Stat(filepath.Join(h.dir, "disks", "web-01.qcow2")); err != nil {
+		t.Fatalf("disk was not created: %v", err)
+	}
+
+	code, list := h.do(t, http.MethodGet, "/api/v1/vms", nil)
+	if code != http.StatusOK {
+		t.Fatalf("list: want 200, got %d", code)
+	}
+	if vms, _ := list["vms"].([]interface{}); len(vms) != 1 {
+		t.Fatalf("want one vm, got %v", list["vms"])
+	}
+
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/web-01/start", nil); code != http.StatusOK {
+		t.Fatalf("start: want 200, got %d", code)
+	}
+	code, console := h.do(t, http.MethodGet, "/api/v1/vms/web-01/console", nil)
+	if code != http.StatusOK {
+		t.Fatalf("console: want 200, got %d (%v)", code, console)
+	}
+
+	// A running VM can be snapshotted now: disk-only by default, memory if asked.
+	if code, body := h.do(t, http.MethodPost, "/api/v1/vms/web-01/snapshots", map[string]interface{}{
+		"name": "s-live",
+	}); code != http.StatusCreated {
+		t.Fatalf("snapshot of a running vm: want 201, got %d (%v)", code, body)
+	}
+
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/web-01/shutdown", nil); code != http.StatusOK {
+		t.Fatalf("shutdown: want 200, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/web-01/snapshots", map[string]interface{}{"name": "s1"}); code != http.StatusCreated {
+		t.Fatalf("snapshot of a stopped vm: want 201, got %d", code)
+	}
+	code, snaps := h.do(t, http.MethodGet, "/api/v1/vms/web-01/snapshots", nil)
+	if code != http.StatusOK {
+		t.Fatalf("list snapshots: want 200, got %d", code)
+	}
+	if got, _ := snaps["snapshots"].([]interface{}); len(got) != 2 {
+		t.Fatalf("want two snapshots, got %v", snaps["snapshots"])
+	}
+
+	if code, _ := h.do(t, http.MethodDelete, "/api/v1/vms/web-01", nil); code != http.StatusNoContent {
+		t.Fatalf("delete: want 204, got %d", code)
+	}
+	if _, err := os.Stat(filepath.Join(h.dir, "disks", "web-01.qcow2")); !os.IsNotExist(err) {
+		t.Fatalf("disk should be gone, stat error: %v", err)
+	}
+
+	_, tasks := h.do(t, http.MethodGet, "/api/v1/tasks", nil)
+	taskList, _ := tasks["tasks"].([]interface{})
+	if len(taskList) == 0 {
+		t.Fatal("no tasks were recorded")
+	}
+}
+
+func TestCreateValidation(t *testing.T) {
+	h := newHarness(t, "")
+
+	code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{"name": "Bad_Name", "template": "debian-12"})
+	if code != http.StatusBadRequest {
+		t.Fatalf("bad name: want 400, got %d", code)
+	}
+	code, _ = h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{"name": "ok-name", "template": "missing"})
+	if code != http.StatusNotFound {
+		t.Fatalf("missing template: want 404, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{"name": "ok-name", "template": "debian-12"}); code != http.StatusCreated {
+		t.Fatalf("create: want 201, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{"name": "ok-name", "template": "debian-12"}); code != http.StatusConflict {
+		t.Fatalf("duplicate: want 409, got %d", code)
+	}
+}
+
+func TestAuth(t *testing.T) {
+	h := newHarness(t, "s3cret")
+
+	res, err := http.Get(h.server.URL + "/api/v1/vms")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("without a token: want 401, got %d", res.StatusCode)
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, h.server.URL+"/api/v1/vms", nil)
+	req.Header.Set("Authorization", "Bearer s3cret")
+	res, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("with a token: want 200, got %d", res.StatusCode)
+	}
+}
+
+func TestIndexAndMetrics(t *testing.T) {
+	h := newHarness(t, "")
+
+	res, err := http.Get(h.server.URL + "/")
+	if err != nil {
+		t.Fatalf("index: %v", err)
+	}
+	raw, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || !bytes.Contains(raw, []byte("atom-virt")) {
+		t.Fatalf("index: status %d, body %q", res.StatusCode, raw[:min(len(raw), 60)])
+	}
+
+	res, err = http.Get(h.server.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("metrics: %v", err)
+	}
+	raw, _ = io.ReadAll(res.Body)
+	res.Body.Close()
+	if !bytes.Contains(raw, []byte("atom-virt_vms{state=\"shutoff\"}")) {
+		t.Fatalf("metrics do not contain the vm gauge:\n%s", raw)
+	}
+}
+
+func TestLiveMetrics(t *testing.T) {
+	h := newHarness(t, "")
+
+	code, body := h.do(t, http.MethodGet, "/api/v1/metrics/live", nil)
+	if code != http.StatusOK {
+		t.Fatalf("live metrics: want 200, got %d", code)
+	}
+	if body["cpu_percent"] != 12.5 {
+		t.Fatalf("unexpected sample: %v", body)
+	}
+}
+
+func TestMetricsStream(t *testing.T) {
+	h := newHarness(t, "")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.server.URL+"/api/v1/stream", nil)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	defer res.Body.Close()
+
+	if ct := res.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("content type: %v", ct)
+	}
+
+	reader := bufio.NewReader(res.Body)
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read event: %v", err)
+	}
+	if strings.TrimSpace(line) != "event: metrics" {
+		t.Fatalf("want a metrics event, got %q", line)
+	}
+	line, err = reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read data: %v", err)
+	}
+	data := strings.TrimPrefix(strings.TrimSpace(line), "data: ")
+
+	var sample metrics.Sample
+	if err := json.Unmarshal([]byte(data), &sample); err != nil {
+		t.Fatalf("decode %q: %v", data, err)
+	}
+	if sample.CPUPercent != 12.5 || len(sample.VMs) != 1 {
+		t.Fatalf("unexpected sample: %+v", sample)
+	}
+}
+
+func TestNetworks(t *testing.T) {
+	h := newHarness(t, "")
+
+	code, created := h.do(t, http.MethodPost, "/api/v1/networks", map[string]interface{}{
+		"name": "lab-net", "type": "nat", "subnet": "10.100.0.0/24",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create network: want 201, got %d (%v)", code, created)
+	}
+	if created["gateway"] != "10.100.0.1" {
+		t.Fatalf("gateway was not derived from the subnet: %v", created["gateway"])
+	}
+	if created["type"] != "nat" || created["active"] != true {
+		t.Fatalf("unexpected network: %v", created)
+	}
+
+	code, vm := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "net-vm", "template": "debian-12", "network": "lab-net",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create vm on the network: want 201, got %d (%v)", code, vm)
+	}
+	ifaces, _ := vm["interfaces"].([]interface{})
+	if len(ifaces) != 1 {
+		t.Fatalf("want one interface, got %v", vm["interfaces"])
+	}
+	if got := ifaces[0].(map[string]interface{})["network"]; got != "lab-net" {
+		t.Fatalf("vm is on %v, want lab-net", got)
+	}
+
+	// A network in use must not be removed from under a live VM.
+	if code, _ := h.do(t, http.MethodDelete, "/api/v1/networks/lab-net", nil); code != http.StatusConflict {
+		t.Fatalf("delete a network in use: want 409, got %d", code)
+	}
+
+	_, list := h.do(t, http.MethodGet, "/api/v1/networks", nil)
+	nets, _ := list["networks"].([]interface{})
+	var attached float64
+	for _, raw := range nets {
+		n := raw.(map[string]interface{})
+		if n["name"] == "lab-net" {
+			attached, _ = n["vms"].(float64)
+		}
+	}
+	if attached != 1 {
+		t.Fatalf("attachment count = %v, want 1", attached)
+	}
+
+	// A bridge network needs a bridge name and may carry a VLAN tag.
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/networks", map[string]interface{}{
+		"name": "broken", "type": "bridge",
+	}); code != http.StatusBadRequest {
+		t.Fatalf("bridge without a name: want 400, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/networks", map[string]interface{}{
+		"name": "vlan100", "type": "bridge", "bridge": "vmbr0", "vlan": 100,
+	}); code != http.StatusCreated {
+		t.Fatalf("vlan bridge: want 201, got %d", code)
+	}
+
+	// A VM pointing at a network that does not exist must fail early.
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "ghost", "template": "debian-12", "network": "nope",
+	}); code != http.StatusNotFound {
+		t.Fatalf("unknown network: want 404, got %d", code)
+	}
+
+	if code, _ := h.do(t, http.MethodDelete, "/api/v1/vms/net-vm", nil); code != http.StatusNoContent {
+		t.Fatalf("delete vm: want 204, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodDelete, "/api/v1/networks/lab-net", nil); code != http.StatusNoContent {
+		t.Fatalf("delete unused network: want 204, got %d", code)
+	}
+}
+
+func TestDatastores(t *testing.T) {
+	h := newHarness(t, "")
+
+	code, list := h.do(t, http.MethodGet, "/api/v1/datastores", nil)
+	if code != http.StatusOK {
+		t.Fatalf("list datastores: want 200, got %d", code)
+	}
+	stores, _ := list["datastores"].([]interface{})
+	if len(stores) != 1 || stores[0].(map[string]interface{})["name"] != "local" {
+		t.Fatalf("the built-in local datastore is missing: %v", list["datastores"])
+	}
+
+	// iSCSI without a portal is rejected before any command runs.
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/datastores", map[string]interface{}{
+		"name": "san", "kind": "iscsi",
+	}); code != http.StatusBadRequest {
+		t.Fatalf("iscsi without a portal: want 400, got %d", code)
+	}
+
+	// A directory datastore can be added and used for VM disks.
+	extra := filepath.Join(h.dir, "san", "disks")
+	code, created := h.do(t, http.MethodPost, "/api/v1/datastores", map[string]interface{}{
+		"name": "san", "kind": "dir", "path": extra,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create datastore: want 201, got %d (%v)", code, created)
+	}
+	if created["active"] != true {
+		t.Fatalf("a directory datastore must be active: %v", created)
+	}
+
+	code, vm := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "ds-vm", "template": "debian-12", "datastore": "san",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create vm on datastore: want 201, got %d (%v)", code, vm)
+	}
+	if vm["datastore"] != "san" {
+		t.Fatalf("vm datastore = %v, want san", vm["datastore"])
+	}
+	if _, err := os.Stat(filepath.Join(extra, "ds-vm.qcow2")); err != nil {
+		t.Fatalf("the disk did not land in the datastore: %v", err)
+	}
+
+	// A datastore holding a VM must not disappear; neither does the built-in one.
+	if code, _ := h.do(t, http.MethodDelete, "/api/v1/datastores/san", nil); code != http.StatusConflict {
+		t.Fatalf("delete a datastore in use: want 409, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodDelete, "/api/v1/datastores/local", nil); code != http.StatusConflict {
+		t.Fatalf("delete the built-in datastore: want 409, got %d", code)
+	}
+
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "ghost-ds", "template": "debian-12", "datastore": "nope",
+	}); code != http.StatusNotFound {
+		t.Fatalf("unknown datastore: want 404, got %d", code)
+	}
+
+	if code, _ := h.do(t, http.MethodDelete, "/api/v1/vms/ds-vm", nil); code != http.StatusNoContent {
+		t.Fatalf("delete vm: want 204, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodDelete, "/api/v1/datastores/san", nil); code != http.StatusNoContent {
+		t.Fatalf("delete unused datastore: want 204, got %d", code)
+	}
+}
+
+func TestHostNetwork(t *testing.T) {
+	h := newHarness(t, "")
+
+	code, body := h.do(t, http.MethodGet, "/api/v1/host/interfaces", nil)
+	if code != http.StatusOK {
+		t.Fatalf("interfaces: want 200, got %d (%v)", code, body)
+	}
+	ifaces, _ := body["interfaces"].([]interface{})
+	if len(ifaces) != 2 {
+		t.Fatalf("want 2 interfaces, got %v", body["interfaces"])
+	}
+
+	// Planning is read-only and must show the exact commands and a warning.
+	code, plan := h.do(t, http.MethodPost, "/api/v1/host/network/plan", map[string]interface{}{
+		"kind": "vlan", "parent": "eno1", "vlan_id": 100,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("plan: want 200, got %d (%v)", code, plan)
+	}
+	preview, _ := plan["preview"].([]interface{})
+	if len(preview) == 0 {
+		t.Fatal("the plan has no preview")
+	}
+	if warnings, _ := plan["warnings"].([]interface{}); len(warnings) == 0 {
+		t.Fatal("a host network change must carry a warning")
+	}
+
+	// Invalid requests are rejected before anything runs.
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/host/network/plan", map[string]interface{}{
+		"kind": "vlan", "parent": "eno9", "vlan_id": 100,
+	}); code != http.StatusBadRequest {
+		t.Fatalf("plan with a missing parent: want 400, got %d", code)
+	}
+
+	code, applied := h.do(t, http.MethodPost, "/api/v1/host/network/apply", map[string]interface{}{
+		"kind": "vlan", "parent": "eno1", "vlan_id": 100,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("apply: want 201, got %d (%v)", code, applied)
+	}
+	id, _ := applied["id"].(string)
+	if id == "" || applied["state"] != "pending" {
+		t.Fatalf("unexpected transaction: %v", applied)
+	}
+
+	// Only one change may wait for confirmation at a time.
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/host/network/apply", map[string]interface{}{
+		"kind": "vlan", "parent": "eno1", "vlan_id": 101,
+	}); code != http.StatusConflict {
+		t.Fatalf("second apply: want 409, got %d", code)
+	}
+
+	_, pending := h.do(t, http.MethodGet, "/api/v1/host/network/pending", nil)
+	if pending["pending"] == nil {
+		t.Fatal("the pending change is not reported")
+	}
+
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/host/network/"+id+"/confirm", nil); code != http.StatusOK {
+		t.Fatalf("confirm: want 200, got %d", code)
+	}
+	_, after := h.do(t, http.MethodGet, "/api/v1/host/network/pending", nil)
+	if after["pending"] != nil {
+		t.Fatal("the window did not close after confirmation")
+	}
+}
+
+func TestGuestAgent(t *testing.T) {
+	h := newHarness(t, "")
+
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "agent-vm", "template": "debian-12",
+	}); code != http.StatusCreated {
+		t.Fatalf("create: want 201, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/agent-vm/start", nil); code != http.StatusOK {
+		t.Fatalf("start: want 200, got %d", code)
+	}
+
+	code, info := h.do(t, http.MethodGet, "/api/v1/vms/agent-vm/agent", nil)
+	if code != http.StatusOK {
+		t.Fatalf("agent: want 200, got %d (%v)", code, info)
+	}
+	if info["reachable"] != true {
+		t.Fatalf("the agent must be reachable on a running vm: %v", info)
+	}
+	if info["hostname"] != "agent-vm" {
+		t.Fatalf("hostname = %v", info["hostname"])
+	}
+	if ips, _ := info["ips"].([]interface{}); len(ips) != 1 {
+		t.Fatalf("ips = %v", info["ips"])
+	}
+
+	// The address from the metrics sample is merged into the VM view.
+	h.hub.Publish(metrics.Sample{
+		Time: time.Now().UTC(),
+		VMs:  []metrics.VMSample{{Name: "agent-vm", State: "running", IP: "10.100.0.42"}},
+	})
+	_, vm := h.do(t, http.MethodGet, "/api/v1/vms/agent-vm", nil)
+	if vm["ip"] != "10.100.0.42" {
+		t.Fatalf("vm ip = %v, want the address from the metrics sample", vm["ip"])
+	}
+
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/agent-vm/agent/fsfreeze", map[string]interface{}{
+		"action": "freeze",
+	}); code != http.StatusOK {
+		t.Fatalf("freeze: want 200, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/agent-vm/agent/fsfreeze", map[string]interface{}{
+		"action": "thaw",
+	}); code != http.StatusOK {
+		t.Fatalf("thaw: want 200, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/agent-vm/agent/fsfreeze", map[string]interface{}{
+		"action": "explode",
+	}); code != http.StatusBadRequest {
+		t.Fatalf("unknown action: want 400, got %d", code)
+	}
+
+	// A console request without a reachable VNC port fails cleanly.
+	if code, _ := h.do(t, http.MethodGet, "/api/v1/vms/agent-vm/console/ws", nil); code != http.StatusBadGateway {
+		t.Fatalf("console ws without vnc: want 502, got %d", code)
+	}
+
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/agent-vm/shutdown", nil); code != http.StatusOK {
+		t.Fatalf("shutdown: want 200, got %d", code)
+	}
+	_, stopped := h.do(t, http.MethodGet, "/api/v1/vms/agent-vm/agent", nil)
+	if stopped["reachable"] != false {
+		t.Fatalf("a stopped vm must report the agent as unreachable: %v", stopped)
+	}
+}
+
+func TestSnapshots(t *testing.T) {
+	h := newHarness(t, "")
+
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "snap-vm", "template": "debian-12",
+	}); code != http.StatusCreated {
+		t.Fatalf("create: want 201, got %d", code)
+	}
+
+	// Quiescing needs a running guest.
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/snap-vm/snapshots", map[string]interface{}{
+		"name": "q", "quiesce": true,
+	}); code != http.StatusConflict {
+		t.Fatalf("quiesce on a stopped vm: want 409, got %d", code)
+	}
+
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/snap-vm/start", nil); code != http.StatusOK {
+		t.Fatalf("start: want 200, got %d", code)
+	}
+
+	if code, body := h.do(t, http.MethodPost, "/api/v1/vms/snap-vm/snapshots", map[string]interface{}{
+		"name": "first",
+	}); code != http.StatusCreated {
+		t.Fatalf("disk-only snapshot: want 201, got %d (%v)", code, body)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/snap-vm/snapshots", map[string]interface{}{
+		"name": "second", "memory": true,
+	}); code != http.StatusCreated {
+		t.Fatalf("memory snapshot: want 201, got %d", code)
+	}
+
+	_, list := h.do(t, http.MethodGet, "/api/v1/vms/snap-vm/snapshots", nil)
+	snaps, _ := list["snapshots"].([]interface{})
+	if len(snaps) != 2 {
+		t.Fatalf("want two snapshots, got %v", list["snapshots"])
+	}
+	var withMemory float64
+	for _, raw := range snaps {
+		s := raw.(map[string]interface{})
+		if s["name"] == "second" && s["memory"] == true {
+			withMemory = 1
+		}
+	}
+	if withMemory != 1 {
+		t.Fatalf("the memory flag was not reported: %v", snaps)
+	}
+
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/snap-vm/snapshots/first/revert", nil); code != http.StatusOK {
+		t.Fatalf("revert: want 200, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/snap-vm/snapshots/ghost/revert", nil); code != http.StatusNotFound {
+		t.Fatalf("revert to a missing snapshot: want 404, got %d", code)
+	}
+
+	// Deleting a snapshot that has newer children is refused, not merged.
+	if code, _ := h.do(t, http.MethodDelete, "/api/v1/vms/snap-vm/snapshots/first", nil); code != http.StatusConflict {
+		t.Fatalf("delete a parent snapshot: want 409, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodDelete, "/api/v1/vms/snap-vm/snapshots/second", nil); code != http.StatusNoContent {
+		t.Fatalf("delete the newest snapshot: want 204, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodDelete, "/api/v1/vms/snap-vm/snapshots/first", nil); code != http.StatusNoContent {
+		t.Fatalf("delete the last snapshot: want 204, got %d", code)
+	}
+}
+
+func TestCloneAndTemplate(t *testing.T) {
+	h := newHarness(t, "")
+
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "src-vm", "template": "debian-12",
+	}); code != http.StatusCreated {
+		t.Fatalf("create: want 201, got %d", code)
+	}
+
+	// Cloning and templating read the disk, so a running VM is refused.
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/src-vm/start", nil); code != http.StatusOK {
+		t.Fatalf("start: want 200, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/src-vm/clone", map[string]interface{}{
+		"name": "dst-vm",
+	}); code != http.StatusConflict {
+		t.Fatalf("clone of a running vm: want 409, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/src-vm/template", map[string]interface{}{
+		"name": "golden",
+	}); code != http.StatusConflict {
+		t.Fatalf("template from a running vm: want 409, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/src-vm/shutdown", nil); code != http.StatusOK {
+		t.Fatalf("shutdown: want 200, got %d", code)
+	}
+
+	code, clone := h.do(t, http.MethodPost, "/api/v1/vms/src-vm/clone", map[string]interface{}{
+		"name": "dst-vm",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("clone: want 201, got %d (%v)", code, clone)
+	}
+	if clone["name"] != "dst-vm" || clone["cloned_from"] != "src-vm" {
+		t.Fatalf("unexpected clone: %v", clone)
+	}
+	if clone["state"] != "shutoff" {
+		t.Fatalf("a clone must start shut off: %v", clone["state"])
+	}
+	disk, _ := clone["disk_path"].(string)
+	if !strings.HasSuffix(disk, "dst-vm.qcow2") {
+		t.Fatalf("clone disk = %q", disk)
+	}
+	if _, err := os.Stat(disk); err != nil {
+		t.Fatalf("the cloned disk does not exist: %v", err)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/src-vm/clone", map[string]interface{}{
+		"name": "dst-vm",
+	}); code != http.StatusConflict {
+		t.Fatalf("cloning onto an existing name: want 409, got %d", code)
+	}
+
+	code, tpl := h.do(t, http.MethodPost, "/api/v1/vms/src-vm/template", map[string]interface{}{
+		"name": "golden",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("template: want 201, got %d (%v)", code, tpl)
+	}
+	base, _ := tpl["base_image"].(string)
+	if !strings.HasSuffix(base, filepath.Join("templates", "golden.qcow2")) {
+		t.Fatalf("template image = %q", base)
+	}
+	if _, err := os.Stat(base); err != nil {
+		t.Fatalf("the template image does not exist: %v", err)
+	}
+
+	// The new template is immediately usable.
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "from-golden", "template": "golden",
+	}); code != http.StatusCreated {
+		t.Fatalf("create from the new template: want 201, got %d", code)
+	}
+}
+
+func TestUsersAndRoles(t *testing.T) {
+	h := newHarness(t, "")
+
+	// With no accounts the API is open (the bootstrap creates the first admin).
+	if code, me := h.do(t, http.MethodGet, "/api/v1/auth/me", nil); code != http.StatusOK {
+		t.Fatalf("me without accounts: want 200, got %d (%v)", code, me)
+	}
+
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/users", map[string]interface{}{
+		"name": "root", "role": "admin", "password": "correct-horse",
+	}); code != http.StatusCreated {
+		t.Fatalf("create admin: want 201, got %d", code)
+	}
+
+	// From now on the API is closed.
+	if code, _ := h.do(t, http.MethodGet, "/api/v1/vms", nil); code != http.StatusUnauthorized {
+		t.Fatalf("anonymous access after an account exists: want 401, got %d", code)
+	}
+
+	// Wrong password is rejected.
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/auth/login", map[string]interface{}{
+		"username": "root", "password": "wrong",
+	}); code != http.StatusUnauthorized {
+		t.Fatalf("bad password: want 401, got %d", code)
+	}
+
+	code, login := h.do(t, http.MethodPost, "/api/v1/auth/login", map[string]interface{}{
+		"username": "root", "password": "correct-horse",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("login: want 200, got %d (%v)", code, login)
+	}
+	adminToken, _ := login["token"].(string)
+	if adminToken == "" {
+		t.Fatal("no session token")
+	}
+	if code, _ := h.doAs(t, adminToken, http.MethodGet, "/api/v1/vms", nil); code != http.StatusOK {
+		t.Fatalf("admin GET: want 200, got %d", code)
+	}
+
+	// A viewer may read but not write, and may not look at accounts.
+	if code, _ := h.doAs(t, adminToken, http.MethodPost, "/api/v1/users", map[string]interface{}{
+		"name": "guest", "role": "viewer", "password": "read-only-pass",
+	}); code != http.StatusCreated {
+		t.Fatalf("create viewer: want 201, got %d", code)
+	}
+	_, viewerLogin := h.do(t, http.MethodPost, "/api/v1/auth/login", map[string]interface{}{
+		"username": "guest", "password": "read-only-pass",
+	})
+	viewerToken, _ := viewerLogin["token"].(string)
+	if viewerToken == "" {
+		t.Fatal("no viewer token")
+	}
+	if code, _ := h.doAs(t, viewerToken, http.MethodGet, "/api/v1/vms", nil); code != http.StatusOK {
+		t.Fatalf("viewer GET: want 200, got %d", code)
+	}
+	if code, _ := h.doAs(t, viewerToken, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "nope", "template": "debian-12",
+	}); code != http.StatusForbidden {
+		t.Fatalf("viewer POST: want 403, got %d", code)
+	}
+	if code, _ := h.doAs(t, viewerToken, http.MethodGet, "/api/v1/users", nil); code != http.StatusForbidden {
+		t.Fatalf("viewer users list: want 403, got %d", code)
+	}
+
+	// An operator may run machines but not reshape the host.
+	if code, _ := h.doAs(t, adminToken, http.MethodPost, "/api/v1/users", map[string]interface{}{
+		"name": "op", "role": "operator", "password": "operator-pass",
+	}); code != http.StatusCreated {
+		t.Fatalf("create operator: want 201, got %d", code)
+	}
+	_, opLogin := h.do(t, http.MethodPost, "/api/v1/auth/login", map[string]interface{}{
+		"username": "op", "password": "operator-pass",
+	})
+	opToken, _ := opLogin["token"].(string)
+	if code, _ := h.doAs(t, opToken, http.MethodPost, "/api/v1/networks", map[string]interface{}{
+		"name": "x", "type": "nat", "subnet": "10.9.0.0/24",
+	}); code != http.StatusForbidden {
+		t.Fatalf("operator network write: want 403, got %d", code)
+	}
+
+	// The last administrator cannot be deleted or demoted.
+	if code, _ := h.doAs(t, adminToken, http.MethodDelete, "/api/v1/users/root", nil); code != http.StatusConflict {
+		t.Fatalf("delete the last admin: want 409, got %d", code)
+	}
+	if code, _ := h.doAs(t, adminToken, http.MethodPut, "/api/v1/users/root", map[string]interface{}{
+		"role": "viewer",
+	}); code != http.StatusConflict {
+		t.Fatalf("demote the last admin: want 409, got %d", code)
+	}
+
+	// Logout invalidates the session.
+	if code, _ := h.doAs(t, viewerToken, http.MethodPost, "/api/v1/auth/logout", nil); code != http.StatusNoContent {
+		t.Fatalf("logout: want 204, got %d", code)
+	}
+	if code, _ := h.doAs(t, viewerToken, http.MethodGet, "/api/v1/vms", nil); code != http.StatusUnauthorized {
+		t.Fatalf("after logout: want 401, got %d", code)
+	}
+
+	// The task log records who did what.
+	if code, _ := h.doAs(t, adminToken, http.MethodPost, "/api/v1/templates", map[string]interface{}{
+		"name": "t1", "base_image": filepath.Join(h.dir, "base.qcow2"),
+	}); code != http.StatusCreated {
+		t.Fatalf("create template: want 201, got %d", code)
+	}
+	_, tasks := h.doAs(t, adminToken, http.MethodGet, "/api/v1/tasks", nil)
+	list, _ := tasks["tasks"].([]interface{})
+	if len(list) == 0 {
+		t.Fatal("no tasks")
+	}
+	if actor := list[0].(map[string]interface{})["actor"]; actor != "root" {
+		t.Fatalf("task actor = %v, want root", actor)
+	}
+}
+
+func TestBackupAndRestore(t *testing.T) {
+	h := newHarness(t, "")
+
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "bk-vm", "template": "debian-12",
+	}); code != http.StatusCreated {
+		t.Fatalf("create: want 201, got %d", code)
+	}
+
+	// A running VM must not be archived.
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/bk-vm/start", nil); code != http.StatusOK {
+		t.Fatalf("start: want 200, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/bk-vm/backup", nil); code != http.StatusConflict {
+		t.Fatalf("backup of a running vm: want 409, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/bk-vm/shutdown", nil); code != http.StatusOK {
+		t.Fatalf("shutdown: want 200, got %d", code)
+	}
+
+	code, archive := h.do(t, http.MethodPost, "/api/v1/vms/bk-vm/backup", nil)
+	if code != http.StatusCreated {
+		t.Fatalf("backup: want 201, got %d (%v)", code, archive)
+	}
+	file, _ := archive["file"].(string)
+	if !strings.HasSuffix(file, ".tar") || archive["vm"] != "bk-vm" {
+		t.Fatalf("unexpected archive: %v", archive)
+	}
+	if size, _ := archive["size_bytes"].(float64); size <= 0 {
+		t.Fatalf("empty archive: %v", archive)
+	}
+
+	_, list := h.do(t, http.MethodGet, "/api/v1/backups", nil)
+	backups, _ := list["backups"].([]interface{})
+	if len(backups) != 1 {
+		t.Fatalf("want one archive, got %v", list["backups"])
+	}
+	target, _ := list["target"].(map[string]interface{})
+	if target == nil {
+		t.Fatal("the list does not report where archives are written")
+	}
+	if target["writable"] != true {
+		t.Fatalf("the backup target is not writable: %v", target)
+	}
+	if path, _ := target["path"].(string); !strings.Contains(path, "backups") {
+		t.Fatalf("unexpected backup target path: %q", path)
+	}
+
+	// Restore under a new name.
+	code, restored := h.do(t, http.MethodPost, "/api/v1/backups/"+file+"/restore", map[string]interface{}{
+		"name": "bk-restored",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("restore: want 201, got %d (%v)", code, restored)
+	}
+	if restored["name"] != "bk-restored" || restored["state"] != "shutoff" {
+		t.Fatalf("unexpected restored vm: %v", restored)
+	}
+	disk, _ := restored["disk_path"].(string)
+	if _, err := os.Stat(disk); err != nil {
+		t.Fatalf("the restored disk is missing: %v", err)
+	}
+
+	// The same name twice is a conflict, and the default name is derived.
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/backups/"+file+"/restore", map[string]interface{}{
+		"name": "bk-restored",
+	}); code != http.StatusConflict {
+		t.Fatalf("restore onto an existing vm: want 409, got %d", code)
+	}
+	if code, auto := h.do(t, http.MethodPost, "/api/v1/backups/"+file+"/restore", nil); code != http.StatusCreated {
+		t.Fatalf("restore with a derived name: want 201, got %d (%v)", code, auto)
+	}
+
+	if code, _ := h.do(t, http.MethodDelete, "/api/v1/backups/"+file, nil); code != http.StatusNoContent {
+		t.Fatalf("delete archive: want 204, got %d", code)
+	}
+	_, list = h.do(t, http.MethodGet, "/api/v1/backups", nil)
+	if backups, _ := list["backups"].([]interface{}); len(backups) != 0 {
+		t.Fatalf("the archive is still listed: %v", list["backups"])
+	}
+
+	// A name that is not a plain archive file is refused.
+	if code, _ := h.do(t, http.MethodDelete, "/api/v1/backups/..%2Fstate.json", nil); code != http.StatusBadRequest && code != http.StatusNotFound {
+		t.Fatalf("traversal attempt: want 400/404, got %d", code)
+	}
+}
+
+func TestBackupSchedules(t *testing.T) {
+	h := newHarness(t, "")
+
+	for _, name := range []string{"sched-a", "sched-b"} {
+		if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+			"name": name, "template": "debian-12",
+		}); code != http.StatusCreated {
+			t.Fatalf("create %s: want 201, got %d", name, code)
+		}
+	}
+
+	// Intervals shorter than an hour are refused: this is not a high-frequency
+	// scheduler and pretending otherwise would surprise the operator.
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/schedules", map[string]interface{}{
+		"vms": []string{"*"}, "every": "5m", "keep": 1,
+	}); code != http.StatusBadRequest {
+		t.Fatalf("short interval: want 400, got %d", code)
+	}
+
+	code, created := h.do(t, http.MethodPost, "/api/v1/schedules", map[string]interface{}{
+		"name": "nightly", "vms": []string{"*"}, "every": "24h", "keep": 1,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create schedule: want 201, got %d (%v)", code, created)
+	}
+	id, _ := created["id"].(string)
+	if id == "" {
+		t.Fatal("schedule has no id")
+	}
+
+	code, run := h.do(t, http.MethodPost, "/api/v1/schedules/"+id+"/run", nil)
+	if code != http.StatusOK {
+		t.Fatalf("run: want 200, got %d (%v)", code, run)
+	}
+	if run["ran"] != float64(2) || run["failed"] != float64(0) {
+		t.Fatalf("first run: %v", run)
+	}
+
+	_, list := h.do(t, http.MethodGet, "/api/v1/backups", nil)
+	if backups, _ := list["backups"].([]interface{}); len(backups) != 2 {
+		t.Fatalf("want two archives after the first run, got %v", len(backups))
+	}
+
+	// keep=1: a second run replaces nothing but retention trims to one per VM.
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/schedules/"+id+"/run", nil); code != http.StatusOK {
+		t.Fatalf("second run: want 200, got %d", code)
+	}
+	_, list = h.do(t, http.MethodGet, "/api/v1/backups", nil)
+	backups, _ := list["backups"].([]interface{})
+	if len(backups) != 2 {
+		t.Fatalf("retention did not trim to one per vm: %d archives", len(backups))
+	}
+
+	// The schedule reports when it last ran.
+	_, listed := h.do(t, http.MethodGet, "/api/v1/schedules", nil)
+	schedules, _ := listed["schedules"].([]interface{})
+	if len(schedules) != 1 {
+		t.Fatalf("want one schedule, got %v", listed["schedules"])
+	}
+	if lastRun := schedules[0].(map[string]interface{})["last_run"]; lastRun == nil {
+		t.Fatal("last_run was not recorded")
+	}
+
+	if code, _ := h.do(t, http.MethodDelete, "/api/v1/schedules/"+id, nil); code != http.StatusNoContent {
+		t.Fatalf("delete schedule: want 204, got %d", code)
+	}
+}
+
+func TestCronSchedules(t *testing.T) {
+	h := newHarness(t, "")
+
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "cron-vm", "template": "debian-12",
+	}); code != http.StatusCreated {
+		t.Fatalf("create vm: want 201, got %d", code)
+	}
+
+	// Exactly one of the two modes.
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/schedules", map[string]interface{}{
+		"vms": []string{"*"}, "every": "24h", "at": "03:00",
+	}); code != http.StatusBadRequest {
+		t.Fatalf("both modes: want 400, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/schedules", map[string]interface{}{
+		"vms": []string{"*"}, "at": "25:99",
+	}); code != http.StatusBadRequest {
+		t.Fatalf("bad clock: want 400, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/schedules", map[string]interface{}{
+		"vms": []string{"*"}, "every": "24h", "days": []string{"mon"},
+	}); code != http.StatusBadRequest {
+		t.Fatalf("days with an interval: want 400, got %d", code)
+	}
+
+	code, created := h.do(t, http.MethodPost, "/api/v1/schedules", map[string]interface{}{
+		"name": "nightly", "vms": []string{"*"}, "at": "03:00", "keep": 1,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create: want 201, got %d (%v)", code, created)
+	}
+	nextRaw, _ := created["next_run"].(string)
+	next, err := time.Parse(time.RFC3339, nextRaw)
+	if err != nil {
+		t.Fatalf("next_run %q: %v", nextRaw, err)
+	}
+	if next.Hour() != 3 || next.Minute() != 0 {
+		t.Fatalf("next_run is not at 03:00: %s", next)
+	}
+	if !next.After(time.Now().Add(-time.Minute)) {
+		t.Fatalf("next_run is in the past: %s", next)
+	}
+
+	// A weekday filter lands on that weekday.
+	code, mondays := h.do(t, http.MethodPost, "/api/v1/schedules", map[string]interface{}{
+		"name": "mondays", "vms": []string{"*"}, "at": "04:30", "days": []string{"mon"},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create with days: want 201, got %d (%v)", code, mondays)
+	}
+	mondayNext, err := time.Parse(time.RFC3339, mondays["next_run"].(string))
+	if err != nil {
+		t.Fatalf("next_run: %v", err)
+	}
+	if mondayNext.Weekday() != time.Monday {
+		t.Fatalf("next_run is %s, want Monday", mondayNext.Weekday())
+	}
+
+	// Running now moves the next run forward and records the result.
+	id, _ := created["id"].(string)
+	if code, run := h.do(t, http.MethodPost, "/api/v1/schedules/"+id+"/run", nil); code != http.StatusOK {
+		t.Fatalf("run: want 200, got %d (%v)", code, run)
+	}
+	_, listed := h.do(t, http.MethodGet, "/api/v1/schedules", nil)
+	for _, raw := range listed["schedules"].([]interface{}) {
+		sch := raw.(map[string]interface{})
+		if sch["id"] != id {
+			continue
+		}
+		if sch["last_run"] == nil {
+			t.Fatal("last_run was not recorded")
+		}
+		after, err := time.Parse(time.RFC3339, sch["next_run"].(string))
+		if err != nil {
+			t.Fatalf("next_run: %v", err)
+		}
+		if !after.After(next.Add(-time.Second)) {
+			t.Fatalf("next_run did not move forward: %s -> %s", next, after)
+		}
+	}
+}
+
+func TestBackupVerify(t *testing.T) {
+	h := newHarness(t, "")
+
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "vb-vm", "template": "debian-12",
+	}); code != http.StatusCreated {
+		t.Fatalf("create: want 201, got %d", code)
+	}
+	code, archive := h.do(t, http.MethodPost, "/api/v1/vms/vb-vm/backup", nil)
+	if code != http.StatusCreated {
+		t.Fatalf("backup: want 201, got %d (%v)", code, archive)
+	}
+	file, _ := archive["file"].(string)
+
+	code, result := h.do(t, http.MethodPost, "/api/v1/backups/"+file+"/verify", nil)
+	if code != http.StatusOK {
+		t.Fatalf("verify: want 200, got %d (%v)", code, result)
+	}
+	if result["ok"] != true {
+		t.Fatalf("a fresh archive must verify, got %v", result)
+	}
+
+	// The result is remembered and reported with the archive.
+	_, list := h.do(t, http.MethodGet, "/api/v1/backups", nil)
+	for _, raw := range list["backups"].([]interface{}) {
+		b := raw.(map[string]interface{})
+		if b["file"] != file {
+			continue
+		}
+		if b["verify_ok"] != true || b["verified_at"] == nil {
+			t.Fatalf("verification was not recorded: %v", b)
+		}
+	}
+
+	// The throwaway machine used for the test must not survive.
+	_, vms := h.do(t, http.MethodGet, "/api/v1/vms", nil)
+	for _, raw := range vms["vms"].([]interface{}) {
+		if name, _ := raw.(map[string]interface{})["name"].(string); strings.HasPrefix(name, "verify-") {
+			t.Fatalf("the verification vm was left behind: %s", name)
+		}
+	}
+
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/backups/missing-20260101-000000.000000.tar/verify", nil); code != http.StatusNotFound {
+		t.Fatalf("verify of a missing archive: want 404, got %d", code)
+	}
+
+	// A schedule can verify what it produced.
+	code, sch := h.do(t, http.MethodPost, "/api/v1/schedules", map[string]interface{}{
+		"name": "verified", "vms": []string{"vb-vm"}, "every": "24h", "keep": 1, "verify": true,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create schedule: want 201, got %d (%v)", code, sch)
+	}
+	id, _ := sch["id"].(string)
+	if code, run := h.do(t, http.MethodPost, "/api/v1/schedules/"+id+"/run", nil); code != http.StatusOK {
+		t.Fatalf("run: want 200, got %d (%v)", code, run)
+	}
+	_, listed := h.do(t, http.MethodGet, "/api/v1/schedules", nil)
+	for _, raw := range listed["schedules"].([]interface{}) {
+		s := raw.(map[string]interface{})
+		if s["id"] != id {
+			continue
+		}
+		result, _ := s["last_result"].(string)
+		if !strings.Contains(result, "проверено: 1") {
+			t.Fatalf("the schedule did not verify its archive: %q", result)
+		}
+	}
+}
+
+func TestLDAPLogin(t *testing.T) {
+	directory := auth.NewLDAP(auth.LDAPConfig{
+		URL:         "ldaps://dc1.example.ru",
+		BaseDN:      "dc=example,dc=ru",
+		AdminGroup:  "CN=atom-virt-admins,OU=Groups,DC=example,DC=ru",
+		DefaultRole: auth.RoleViewer,
+	}, &ldapTestRunner{password: "user-secret"})
+
+	h := newHarnessOpts(t, "", directory)
+
+	// A configured directory alone closes the API.
+	if code, _ := h.do(t, http.MethodGet, "/api/v1/vms", nil); code != http.StatusUnauthorized {
+		t.Fatalf("anonymous access with a directory: want 401, got %d", code)
+	}
+
+	code, login := h.do(t, http.MethodPost, "/api/v1/auth/login", map[string]interface{}{
+		"username": "i.petrov", "password": "user-secret",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("directory login: want 200, got %d (%v)", code, login)
+	}
+	user, _ := login["user"].(map[string]interface{})
+	if user["role"] != "admin" {
+		t.Fatalf("role = %v, want admin from the group", user["role"])
+	}
+	token, _ := login["token"].(string)
+	if code, _ := h.doAs(t, token, http.MethodGet, "/api/v1/vms", nil); code != http.StatusOK {
+		t.Fatalf("authenticated read: want 200, got %d", code)
+	}
+
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/auth/login", map[string]interface{}{
+		"username": "i.petrov", "password": "wrong",
+	}); code != http.StatusUnauthorized {
+		t.Fatalf("wrong directory password: want 401, got %d", code)
+	}
+}
+
+func TestFirmwareTemplates(t *testing.T) {
+	h := newHarness(t, "")
+	base := filepath.Join(h.dir, "base.qcow2")
+
+	// Secure Boot without EFI is rejected instead of silently downgraded.
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/templates", map[string]interface{}{
+		"name": "bad", "base_image": base, "firmware": "bios", "secure_boot": true,
+	}); code != http.StatusBadRequest {
+		t.Fatalf("secure boot on BIOS: want 400, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/templates", map[string]interface{}{
+		"name": "weird", "base_image": base, "firmware": "coreboot",
+	}); code != http.StatusBadRequest {
+		t.Fatalf("unknown firmware: want 400, got %d", code)
+	}
+
+	code, tpl := h.do(t, http.MethodPost, "/api/v1/templates", map[string]interface{}{
+		"name": "efi-tpl", "base_image": base, "firmware": "efi", "secure_boot": true, "tpm": true,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create template: want 201, got %d (%v)", code, tpl)
+	}
+	if tpl["firmware"] != "efi" || tpl["secure_boot"] != true || tpl["tpm"] != true {
+		t.Fatalf("unexpected template: %v", tpl)
+	}
+
+	code, vm := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "efi-vm", "template": "efi-tpl",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create vm: want 201, got %d (%v)", code, vm)
+	}
+	if vm["firmware"] != "efi" || vm["secure_boot"] != true || vm["tpm"] != true {
+		t.Fatalf("the firmware settings did not reach the vm: %v", vm)
+	}
+
+	// A template created the old way still yields a BIOS machine.
+	code, plain := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "plain-vm", "template": "debian-12",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create plain vm: want 201, got %d", code)
+	}
+	if plain["firmware"] != "bios" {
+		t.Fatalf("the default firmware is %v, want bios", plain["firmware"])
+	}
+}
+
+func TestPerformanceTemplates(t *testing.T) {
+	h := newHarness(t, "")
+	base := filepath.Join(h.dir, "base.qcow2")
+
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/templates", map[string]interface{}{
+		"name": "bad-pin", "base_image": base, "pin_cpus": "5-2",
+	}); code != http.StatusBadRequest {
+		t.Fatalf("reversed cpu range: want 400, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/templates", map[string]interface{}{
+		"name": "odd-huge", "base_image": base, "hugepages": true, "memory_mib": 1001,
+	}); code != http.StatusBadRequest {
+		t.Fatalf("odd memory with hugepages: want 400, got %d", code)
+	}
+
+	code, tpl := h.do(t, http.MethodPost, "/api/v1/templates", map[string]interface{}{
+		"name": "perf", "base_image": base,
+		"memory_mib": 2048, "pin_cpus": "2-5", "hugepages": true, "numa_node": "0",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create template: want 201, got %d (%v)", code, tpl)
+	}
+	if tpl["pin_cpus"] != "2-5" || tpl["hugepages"] != true || tpl["numa_node"] != "0" {
+		t.Fatalf("unexpected template: %v", tpl)
+	}
+
+	code, vm := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "perf-vm", "template": "perf",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create vm: want 201, got %d (%v)", code, vm)
+	}
+	if vm["pin_cpus"] != "2-5" || vm["hugepages"] != true || vm["numa_node"] != "0" {
+		t.Fatalf("performance settings did not reach the vm: %v", vm)
+	}
+}
+
+func TestTemplateISO(t *testing.T) {
+	h := newHarness(t, "")
+
+	iso := filepath.Join(h.dir, "install.iso")
+	if err := os.WriteFile(iso, []byte("iso"), 0o644); err != nil {
+		t.Fatalf("write iso: %v", err)
+	}
+
+	code, _ := h.do(t, http.MethodPost, "/api/v1/templates", map[string]interface{}{
+		"name":       "with-iso",
+		"base_image": filepath.Join(h.dir, "base.qcow2"),
+		"iso":        iso,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("template with iso: want 201, got %d", code)
+	}
+
+	code, vm := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name":     "iso-vm",
+		"template": "with-iso",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create from iso template: want 201, got %d", code)
+	}
+	if vm["iso"] != iso {
+		t.Fatalf("iso did not reach the vm: %v", vm["iso"])
+	}
+
+	code, _ = h.do(t, http.MethodPost, "/api/v1/templates", map[string]interface{}{
+		"name":       "bad-iso",
+		"base_image": filepath.Join(h.dir, "base.qcow2"),
+		"iso":        filepath.Join(h.dir, "missing.iso"),
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("missing iso: want 400, got %d", code)
+	}
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}

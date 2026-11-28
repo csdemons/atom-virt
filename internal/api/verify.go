@@ -1,0 +1,177 @@
+package api
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"atom-virt/internal/backup"
+	"atom-virt/internal/virt"
+)
+
+// verifyBootWait is how long a restored copy is allowed to run before we call
+// the restore good. It is a field so tests do not sleep.
+const defaultVerifyBootWait = 10 * time.Second
+
+// verifyArchive restores an archive into a throwaway directory, checks the disk
+// and boots it under a temporary name, then removes everything.
+//
+// This is not a full functional test of the guest: it proves the archive opens,
+// the image is structurally sound and the machine gets past the bootloader.
+// That catches the failures that actually happen - truncated archive, corrupt
+// qcow2, broken metadata.
+func (s *Server) verifyArchive(ctx context.Context, file string) (backup.Verification, error) {
+	started := time.Now()
+	result := backup.Verification{At: started.UTC()}
+
+	src := filepath.Join(s.backupDir(), file)
+	if _, err := os.Stat(src); err != nil {
+		return result, fmt.Errorf("%w: архив %s", virt.ErrNotFound, file)
+	}
+
+	tmpDir, err := os.MkdirTemp("", "atom-virt-verify-")
+	if err != nil {
+		return result, fmt.Errorf("temp dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	disk := filepath.Join(tmpDir, "disk.qcow2")
+	meta, err := backup.Extract(ctx, src, disk)
+	if err != nil {
+		result.Message = "распаковка: " + err.Error()
+		return result, nil
+	}
+
+	// Structural check: qemu-img reads the whole image and reports corruption.
+	if out, err := s.backupRun.Run(ctx, qemuImgPath(), "check", disk); err != nil {
+		result.Message = "qemu-img check: " + strings.TrimSpace(string(out))
+		if result.Message == "qemu-img check: " {
+			result.Message = "qemu-img check: " + err.Error()
+		}
+		return result, nil
+	}
+
+	name := fmt.Sprintf("verify-%d", time.Now().UnixNano())
+	spec := virt.Spec{
+		Name:       name,
+		MemoryMiB:  512,
+		VCPUs:      1,
+		DiskPath:   disk,
+		DiskFormat: "qcow2",
+		Network:    meta.Network,
+	}
+	if spec.Network == "" {
+		spec.Network = "default"
+	}
+
+	d, err := s.hv.DefineExisting(ctx, spec)
+	if err != nil {
+		result.Message = "определение домена: " + err.Error()
+		return result, nil
+	}
+	_ = d
+
+	// Whatever happens next, the temporary machine must not survive.
+	defer func() {
+		_ = s.hv.Stop(ctx, name)
+		_ = s.hv.Undefine(ctx, name, true)
+	}()
+
+	if err := s.hv.Start(ctx, name); err != nil {
+		result.Message = "запуск: " + err.Error()
+		return result, nil
+	}
+
+	if s.verifyBootWait > 0 {
+		select {
+		case <-ctx.Done():
+			result.Message = "проверка прервана"
+			return result, nil
+		case <-time.After(s.verifyBootWait):
+		}
+	}
+
+	dom, err := s.hv.Get(ctx, name)
+	if err != nil {
+		result.Message = "состояние: " + err.Error()
+		return result, nil
+	}
+	if dom.State != virt.StateRunning {
+		result.Message = "машина не осталась в работе: " + string(dom.State)
+		return result, nil
+	}
+
+	result.OK = true
+	result.Message = "восстановлена и запущена"
+	return result, nil
+}
+
+func (s *Server) routeVerify(w http.ResponseWriter, r *http.Request, seg []string) {
+	if len(seg) != 3 || seg[2] != "verify" {
+		writeError(w, http.StatusNotFound, "not_found", "unknown backup action")
+		return
+	}
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, "POST")
+		return
+	}
+	s.handleVerifyBackup(w, r, seg[1])
+}
+
+func (s *Server) handleVerifyBackup(w http.ResponseWriter, r *http.Request, file string) {
+	if !backupFileRE.MatchString(file) {
+		s.failf(w, http.StatusBadRequest, "invalid", "недопустимое имя архива")
+		return
+	}
+
+	task := s.startTask(r, "backup.verify", file)
+	result, err := s.verifyArchive(r.Context(), file)
+	if err != nil {
+		s.finishTask(task, err)
+		s.fail(w, err)
+		return
+	}
+
+	idx := backup.LoadIndex(s.backupDir())
+	idx[file] = result
+	if saveErr := idx.Save(s.backupDir()); saveErr != nil {
+		// The verification itself stands; the record just did not persist.
+		result.Message += " (результат не сохранён: " + saveErr.Error() + ")"
+	}
+
+	if !result.OK {
+		s.finishTask(task, fmt.Errorf("%s", result.Message))
+	} else {
+		s.finishTask(task, nil)
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"file":    file,
+		"ok":      result.OK,
+		"message": result.Message,
+		"at":      result.At,
+	})
+}
+
+// verifyIfScheduled runs after a schedule produced archives.
+func (s *Server) verifyArchives(ctx context.Context, files []string) (checked, failed int, lastErr string) {
+	for _, file := range files {
+		result, err := s.verifyArchive(ctx, file)
+		checked++
+		if err != nil || !result.OK {
+			failed++
+			if err != nil {
+				lastErr = file + ": " + err.Error()
+			} else {
+				lastErr = file + ": " + result.Message
+			}
+		}
+		idx := backup.LoadIndex(s.backupDir())
+		idx[file] = result
+		_ = idx.Save(s.backupDir())
+	}
+	return checked, failed, lastErr
+}

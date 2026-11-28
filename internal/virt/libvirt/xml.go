@@ -1,0 +1,147 @@
+package libvirt
+
+import (
+	"encoding/xml"
+	"fmt"
+	"strings"
+
+	"atom-virt/internal/virt"
+)
+
+// This file holds the domain XML renderer. It has no cgo and no libvirt
+// dependency on purpose: the shape of the XML is where most mistakes happen, so
+// it must be testable on any machine, not only on a KVM host.
+
+func esc(s string) string {
+	var b strings.Builder
+	xml.EscapeText(&b, []byte(s))
+	return b.String()
+}
+
+// buildDomainXML renders the domain definition for a new machine.
+func buildDomainXML(spec virt.Spec) string {
+	efi := spec.Firmware == virt.FirmwareEFI || spec.SecureBoot
+
+	var b strings.Builder
+	b.WriteString("<domain type='kvm'>\n")
+	fmt.Fprintf(&b, "  <name>%s</name>\n", esc(spec.Name))
+	fmt.Fprintf(&b, "  <memory unit='MiB'>%d</memory>\n", spec.MemoryMiB)
+	fmt.Fprintf(&b, "  <currentMemory unit='MiB'>%d</currentMemory>\n", spec.MemoryMiB)
+	if spec.HugePages {
+		// The host must have hugepages reserved; without them the domain fails
+		// to start rather than silently using normal pages.
+		b.WriteString("  <memoryBacking>\n    <hugepages/>\n  </memoryBacking>\n")
+	}
+
+	// Pin the vCPU set when asked: placement=static plus explicit vcpupin keeps
+	// the mapping visible in the XML instead of leaving it to libvirt's default.
+	var pinned []int
+	if spec.PinCPUs != "" {
+		pinned, _ = virt.ParseCPUSet(spec.PinCPUs)
+	}
+	if len(pinned) > 0 {
+		fmt.Fprintf(&b, "  <vcpu placement='static' cpuset='%s'>%d</vcpu>\n", esc(virt.CPUSetString(pinned)), spec.VCPUs)
+	} else {
+		fmt.Fprintf(&b, "  <vcpu placement='static'>%d</vcpu>\n", spec.VCPUs)
+	}
+	if len(pinned) > 0 {
+		b.WriteString("  <cputune>\n")
+		for i := 0; i < spec.VCPUs; i++ {
+			fmt.Fprintf(&b, "    <vcpupin vcpu='%d' cpuset='%d'/>\n", i, pinned[i%len(pinned)])
+		}
+		b.WriteString("  </cputune>\n")
+	}
+	if spec.NUMANode != "" {
+		fmt.Fprintf(&b, "  <numatune>\n    <memory mode='strict' nodeset='%s'/>\n  </numatune>\n", esc(spec.NUMANode))
+	}
+
+	if efi {
+		// firmware='efi' lets libvirt pick OVMF from its firmware descriptors,
+		// so the paths stay out of our code and keep working after a package
+		// update renames the files.
+		b.WriteString("  <os firmware='efi'>\n")
+		b.WriteString("    <type arch='x86_64' machine='q35'>hvm</type>\n")
+		if spec.SecureBoot {
+			b.WriteString("    <firmware>\n      <feature enabled='yes' name='secure-boot'/>\n    </firmware>\n")
+		}
+	} else {
+		b.WriteString("  <os>\n    <type arch='x86_64' machine='q35'>hvm</type>\n")
+	}
+	b.WriteString("    <boot dev='hd'/>\n")
+	if spec.ISO != "" {
+		// Disk first, CD-ROM second: an empty disk falls through to the ISO, and
+		// an installed guest boots straight from the disk with the ISO still
+		// attached. The boot menu gives a way to override that by hand.
+		b.WriteString("    <boot dev='cdrom'/>\n")
+		b.WriteString("    <bootmenu enable='yes' timeout='3000'/>\n")
+	}
+	b.WriteString("  </os>\n")
+
+	b.WriteString("  <features>\n    <acpi/>\n    <apic/>\n")
+	if spec.SecureBoot {
+		// OVMF needs SMM to enforce secure boot; without it the firmware
+		// silently falls back to insecure mode and the setting lies.
+		b.WriteString("    <smm state='on'/>\n")
+	}
+	b.WriteString("  </features>\n")
+
+	// host-model, never host-passthrough: passthrough pins the domain to this
+	// exact CPU and makes live migration to another node impossible later.
+	b.WriteString("  <cpu mode='host-model'/>\n")
+	b.WriteString("  <clock offset='utc'/>\n")
+	b.WriteString("  <on_poweroff>destroy</on_poweroff>\n")
+	b.WriteString("  <on_reboot>restart</on_reboot>\n")
+	b.WriteString("  <on_crash>destroy</on_crash>\n")
+	b.WriteString("  <devices>\n")
+
+	fmt.Fprintf(&b, "    <disk type='file' device='disk'>\n")
+	fmt.Fprintf(&b, "      <driver name='qemu' type='%s' cache='none' io='native' discard='unmap'/>\n", esc(spec.DiskFormat))
+	fmt.Fprintf(&b, "      <source file='%s'/>\n", esc(spec.DiskPath))
+	b.WriteString("      <target dev='vda' bus='virtio'/>\n    </disk>\n")
+
+	if spec.ISO != "" {
+		b.WriteString("    <disk type='file' device='cdrom'>\n")
+		b.WriteString("      <driver name='qemu' type='raw'/>\n")
+		fmt.Fprintf(&b, "      <source file='%s'/>\n", esc(spec.ISO))
+		b.WriteString("      <target dev='sda' bus='sata'/>\n      <readonly/>\n    </disk>\n")
+	}
+
+	network := spec.Network
+	if network == "" && spec.Bridge == "" {
+		network = "default"
+	}
+	switch {
+	case network != "":
+		b.WriteString("    <interface type='network'>\n")
+		fmt.Fprintf(&b, "      <source network='%s'/>\n", esc(network))
+		b.WriteString("      <model type='virtio'/>\n")
+		if spec.MAC != "" {
+			fmt.Fprintf(&b, "      <mac address='%s'/>\n", esc(spec.MAC))
+		}
+		b.WriteString("    </interface>\n")
+	default:
+		b.WriteString("    <interface type='bridge'>\n")
+		fmt.Fprintf(&b, "      <source bridge='%s'/>\n", esc(spec.Bridge))
+		b.WriteString("      <model type='virtio'/>\n")
+		if spec.MAC != "" {
+			fmt.Fprintf(&b, "      <mac address='%s'/>\n", esc(spec.MAC))
+		}
+		b.WriteString("    </interface>\n")
+	}
+
+	// VNC listens on loopback only: the console is meant to be reached through
+	// atom-virt's websocket proxy, not directly.
+	b.WriteString("    <graphics type='vnc' port='-1' autoport='yes' listen='127.0.0.1'>\n")
+	b.WriteString("      <listen type='address' address='127.0.0.1'/>\n    </graphics>\n")
+	b.WriteString("    <video>\n      <model type='qxl'/>\n    </video>\n")
+	b.WriteString("    <console type='pty'>\n      <target type='serial' port='0'/>\n    </console>\n")
+	b.WriteString("    <channel type='unix'>\n      <target type='virtio' name='org.qemu.guest_agent.0'/>\n    </channel>\n")
+	if spec.TPM {
+		// swtpm-backed emulated TPM 2.0: what Windows 11 and measured boot want.
+		b.WriteString("    <tpm model='tpm-crb'>\n      <backend type='emulator' version='2.0'/>\n    </tpm>\n")
+	}
+	b.WriteString("    <memballoon model='virtio'/>\n")
+	b.WriteString("    <rng model='virtio'>\n      <backend model='random'>/dev/urandom</backend>\n    </rng>\n")
+	b.WriteString("  </devices>\n</domain>\n")
+	return b.String()
+}

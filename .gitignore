@@ -1,0 +1,8 @@
+bin/
+dist/
+data/
+tmpdemo/
+*.exe
+*.test
+*.out
+*.iso

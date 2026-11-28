@@ -1,0 +1,449 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>atom-virt</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="brand"><span class="dot"></span>atom-virt</div>
+  <div class="meta" id="hostmeta">подключение…</div>
+  <div class="spacer"></div>
+  <span class="meta" id="whoami"></span>
+  <button class="ghost small" id="logout">Выйти</button>
+  <button class="ghost" id="refresh" title="Обновить">Обновить</button>
+</header>
+
+<nav>
+  <button class="tab active" data-tab="vms">Виртуальные машины</button>
+  <button class="tab" data-tab="net">Сети</button>
+  <button class="tab" data-tab="storage">Хранилища</button>
+  <button class="tab" data-tab="backups">Бэкапы</button>
+  <button class="tab" data-tab="hostnet">Сеть хоста</button>
+  <button class="tab" data-tab="host">Хост</button>
+  <button class="tab" data-tab="templates">Шаблоны</button>
+  <button class="tab" data-tab="tasks">Журнал</button>
+  <button class="tab admin-only" data-tab="users">Пользователи</button>
+</nav>
+
+<main>
+  <section id="tab-vms">
+    <div class="row">
+      <h2>Виртуальные машины</h2>
+      <button id="newvmtoggle">Создать</button>
+    </div>
+
+    <form id="newvm" class="card hidden">
+      <div class="grid">
+        <label>Имя<input name="name" placeholder="web-01" pattern="[a-z0-9][a-z0-9-]*" required></label>
+        <label>Шаблон<select name="template" id="template-select" required></select></label>
+        <label>Память, МиБ<input name="memory_mib" type="number" min="128" step="128" placeholder="из шаблона"></label>
+        <label>vCPU<input name="vcpus" type="number" min="1" max="256" placeholder="из шаблона"></label>
+        <label>Диск, ГиБ<input name="disk_gib" type="number" min="1" placeholder="из шаблона"></label>
+        <label>Сеть<select name="network" id="network-select"></select></label>
+        <label>Датастор<select name="datastore" id="datastore-select"></select></label>
+        <label>Описание<input name="description" placeholder="необязательно"></label>
+      </div>
+      <div class="row end">
+        <button type="button" class="ghost" id="newvmcancel">Отмена</button>
+        <button type="submit">Создать</button>
+      </div>
+    </form>
+
+    <table>
+      <thead>
+        <tr><th>Имя</th><th>Состояние</th><th>IP</th><th>vCPU</th><th>Память</th><th>Шаблон</th><th>Действия</th></tr>
+      </thead>
+      <tbody id="vms-body"></tbody>
+    </table>
+    <p class="empty hidden" id="vms-empty">Пока ни одной машины. Создайте первую из шаблона.</p>
+  </section>
+
+  <section id="tab-net" class="hidden">
+    <div class="row">
+      <h2>Сети</h2>
+      <div class="spacer"></div>
+      <button id="newnettoggle">Создать сеть</button>
+    </div>
+
+    <form id="newnet" class="card hidden">
+      <div class="grid">
+        <label>Имя<input name="name" placeholder="lab-net" pattern="[a-z0-9][a-z0-9-]*" required></label>
+        <label>Тип<select name="type">
+          <option value="nat">NAT — изолированная, с выходом в сеть хоста</option>
+          <option value="routed">Routed — маршрутизируемая</option>
+          <option value="bridge">Bridge — существующий мост хоста</option>
+        </select></label>
+        <label>Подсеть (CIDR)<input name="subnet" placeholder="10.100.0.0/24"></label>
+        <label>Шлюз<input name="gateway" placeholder="по умолчанию первый адрес"></label>
+        <label>Мост хоста<input name="bridge" placeholder="vmbr0 — для типа bridge"></label>
+        <label>VLAN<input name="vlan" type="number" min="0" max="4094" placeholder="0 — без тега"></label>
+      </div>
+      <div class="row end">
+        <button type="button" class="ghost" id="newnetcancel">Отмена</button>
+        <button type="submit">Создать</button>
+      </div>
+    </form>
+
+    <table>
+      <thead>
+        <tr><th>Имя</th><th>Тип</th><th>Подсеть</th><th>Шлюз</th><th>VLAN</th><th>ВМ</th><th></th></tr>
+      </thead>
+      <tbody id="net-body"></tbody>
+    </table>
+    <p class="empty hidden" id="net-empty">Сетей нет.</p>
+
+    <div class="note">
+      Пока это виртуальные сети libvirt: NAT, routed и подключение к уже существующему мосту хоста
+      с VLAN-тегом. Создание самих мостов, агрегации каналов и VLAN на физических адаптерах —
+      следующий шаг, и там изменение применяется с подтверждением и автоматическим откатом.
+    </div>
+  </section>
+
+  <section id="tab-storage" class="hidden">
+    <div class="row">
+      <h2>Хранилища</h2>
+      <div class="spacer"></div>
+      <button id="newdstoggle">Добавить</button>
+    </div>
+
+    <form id="newds" class="card hidden">
+      <div class="grid">
+        <label>Имя<input name="name" placeholder="san-01" pattern="[a-z0-9][a-z0-9-]*" required></label>
+        <label>Тип<select name="kind">
+          <option value="iscsi">iSCSI — LUN на SAN</option>
+          <option value="dir">Каталог на хосте</option>
+        </select></label>
+        <label>Портал (host:port)<input name="portal" placeholder="10.10.0.5:3260"></label>
+        <label>Target IQN<input name="target" placeholder="iqn.2005-10.org.freenas.ctl:kvm"></label>
+        <label>LUN<input name="lun" type="number" min="0" value="0"></label>
+        <label>Точка монтирования<input name="path" placeholder="по умолчанию — в каталоге данных"></label>
+      </div>
+      <div class="row end">
+        <button type="button" class="ghost" id="newdscancel">Отмена</button>
+        <button type="submit">Добавить</button>
+      </div>
+    </form>
+
+    <table>
+      <thead>
+        <tr><th>Имя</th><th>Состояние</th><th>Расположение</th><th>Свободно</th><th>ВМ</th><th></th></tr>
+      </thead>
+      <tbody id="ds-body"></tbody>
+    </table>
+    <p class="empty hidden" id="ds-empty">Хранилищ нет.</p>
+
+    <div class="note">
+      LUN никогда не форматируется автоматически: если на нём нет файловой системы, панель
+      откажется его подключать и покажет команду для хоста. Это единственная операция в хранилище,
+      которую нельзя отменить.
+    </div>
+  </section>
+
+  <section id="tab-backups" class="hidden">
+    <div class="row">
+      <h2>Резервные копии</h2>
+      <div class="spacer"></div>
+      <button class="ghost" id="backups-refresh">Обновить</button>
+    </div>
+
+    <p class="mono" id="backup-target"></p>
+
+    <table>
+      <thead><tr><th>Архив</th><th>Машина</th><th>Размер</th><th>Создан</th><th>Проверка</th><th></th></tr></thead>
+      <tbody id="backup-body"></tbody>
+    </table>
+    <p class="empty hidden" id="backup-empty">Копий нет. Остановите машину и нажмите «Бэкап».</p>
+
+    <div class="note">
+      Архив — обычный tar: <code>meta.json</code> и сжатый qcow2-диск. Восстановление создаёт
+      новую машину, исходная не меняется. Копия снимается только с выключенной VM — диск
+      работающей машины не согласован.
+    </div>
+
+    <div class="row" style="margin-top: 22px">
+      <h2>Расписания</h2>
+      <div class="spacer"></div>
+      <button id="newschtoggle">Добавить</button>
+    </div>
+
+    <form id="newsch" class="card hidden">
+      <div class="grid">
+        <label>Имя<input name="name" placeholder="nightly"></label>
+        <label>Машины<input name="vms" placeholder="* или web-01, db-01" value="*"></label>
+        <label>Интервал<input name="every" placeholder="24h — или оставьте пустым"></label>
+        <label>Время суток<input name="at" placeholder="03:00 — или пусто"></label>
+        <label>Дни недели<input name="days" placeholder="mon,tue — пусто = каждый день"></label>
+        <label>Хранить копий на машину<input name="keep" type="number" min="0" value="7"></label>
+        <label class="inline"><input type="checkbox" name="verify"> проверять копии</label>
+      </div>
+      <div class="row end">
+        <button type="button" class="ghost" id="newschcancel">Отмена</button>
+        <button type="submit">Создать</button>
+      </div>
+    </form>
+
+    <table>
+      <thead><tr><th>Имя</th><th>Машины</th><th>Когда</th><th>Хранить</th><th>Последний</th><th>Следующий</th><th></th></tr></thead>
+      <tbody id="sch-body"></tbody>
+    </table>
+    <p class="empty hidden" id="sch-empty">Расписаний нет.</p>
+
+    <div class="note">
+      Планировщик просыпается раз в минуту и запускает то, что назрело. Работающие машины
+      пропускаются, а не считаются ошибкой: расписание не должно ломаться из-за того, что
+      кто-то оставил VM включённой. Retention удаляет самые старые копии каждой машины сверх
+      указанного числа.
+    </div>
+  </section>
+
+  <section id="tab-hostnet" class="hidden">
+    <div class="row">
+      <h2>Сеть хоста</h2>
+      <span class="chip warn">необратимо без подтверждения</span>
+      <div class="spacer"></div>
+      <button class="ghost" id="ifrefresh">Обновить</button>
+    </div>
+
+    <div id="tx-banner" class="tx hidden">
+      <div>
+        <div><b>Изменение применено и ждёт подтверждения</b></div>
+        <div class="mono" id="tx-left">—</div>
+      </div>
+      <div class="tx-actions">
+        <button id="tx-confirm">Подтвердить</button>
+        <button class="ghost" id="tx-rollback">Откатить сейчас</button>
+      </div>
+    </div>
+
+    <table>
+      <thead><tr><th>Интерфейс</th><th>Состояние</th><th>Адреса</th><th>Master</th><th>MAC</th></tr></thead>
+      <tbody id="if-body"></tbody>
+    </table>
+    <p class="empty hidden" id="if-empty">Интерфейсы не прочитаны.</p>
+
+    <div class="card" id="net-form">
+      <h3>Изменить</h3>
+      <div class="grid">
+        <label>Тип<select name="kind">
+          <option value="vlan">VLAN</option>
+          <option value="bridge">Мост</option>
+          <option value="bond">Агрегация</option>
+          <option value="address">Адрес на интерфейсе</option>
+        </select></label>
+        <label>Имя<input name="name" placeholder="vmbr0, bond0, eno1.100"></label>
+        <label>Родитель (VLAN)<input name="parent" placeholder="eno1"></label>
+        <label>VLAN ID<input name="vlan_id" type="number" min="1" max="4094"></label>
+        <label>Порты через запятую<input name="ports" placeholder="eno2, eno3"></label>
+        <label>Режим агрегации<select name="mode">
+          <option>802.3ad</option><option>active-backup</option><option>balance-rr</option>
+        </select></label>
+        <label>Интерфейс (для адреса)<input name="interface" placeholder="eno1"></label>
+        <label>Адрес (CIDR)<input name="address" placeholder="10.0.0.10/24"></label>
+        <label>Шлюз<input name="gateway" placeholder="10.0.0.1"></label>
+      </div>
+      <div class="row end">
+        <button type="button" class="ghost" id="net-plan">Проверить</button>
+        <button type="button" id="net-apply">Применить</button>
+      </div>
+      <div id="net-preview" class="hidden"></div>
+    </div>
+
+    <div class="note">
+      Изменение применяется сразу, но не сохраняется, пока вы его не подтвердите. Если связь
+      оборвётся, через отведённое время всё вернётся само — как в TrueNAS. Проверка показывает
+      точные команды и предупреждения до нажатия «Применить».
+    </div>
+  </section>
+
+  <section id="tab-host" class="hidden">
+    <div class="row">
+      <h2>Хост</h2>
+      <span class="badge" id="stream-state">нет связи</span>
+      <div class="spacer"></div>
+      <span class="mono" id="host-uptime"></span>
+    </div>
+
+    <div class="tiles">
+      <div class="tile">
+        <div class="tile-label">CPU</div>
+        <div class="tile-value" id="tile-cpu">—</div>
+        <div class="tile-sub" id="tile-load">load —</div>
+      </div>
+      <div class="tile">
+        <div class="tile-label">Память</div>
+        <div class="tile-value" id="tile-mem">—</div>
+        <div class="tile-sub" id="tile-swap">—</div>
+      </div>
+      <div class="tile">
+        <div class="tile-label">Диск</div>
+        <div class="tile-value" id="tile-disk">—</div>
+        <div class="tile-sub" id="tile-disk-sub">чтение</div>
+      </div>
+      <div class="tile">
+        <div class="tile-label">Сеть</div>
+        <div class="tile-value" id="tile-net">—</div>
+        <div class="tile-sub" id="tile-net-sub">входящий</div>
+      </div>
+    </div>
+
+    <div class="charts">
+      <div class="chart-card"><h3>CPU, %</h3><canvas id="chart-cpu" height="120"></canvas></div>
+      <div class="chart-card"><h3>Память, %</h3><canvas id="chart-mem" height="120"></canvas></div>
+      <div class="chart-card"><h3>Диск, МБ/с</h3><canvas id="chart-disk" height="120"></canvas></div>
+      <div class="chart-card"><h3>Сеть, Мбит/с</h3><canvas id="chart-net" height="120"></canvas></div>
+    </div>
+
+    <div class="row"><h2>Виртуальные машины</h2></div>
+    <table>
+      <thead>
+        <tr><th>Имя</th><th>Состояние</th><th>IP</th><th>vCPU</th><th>CPU, % ядра</th><th>Память</th></tr>
+      </thead>
+      <tbody id="live-vms"></tbody>
+    </table>
+    <p class="empty hidden" id="live-vms-empty">Нет запущенных машин.</p>
+  </section>
+
+  <section id="tab-templates" class="hidden">
+    <div class="row">
+      <h2>Шаблоны</h2>
+      <button id="newtpltoggle">Добавить</button>
+    </div>
+
+    <form id="newtpl" class="card hidden">
+      <div class="grid">
+        <label>Имя<input name="name" placeholder="debian-12" pattern="[a-z0-9][a-z0-9-]*" required></label>
+        <label>Базовый образ (qcow2)<input name="base_image" placeholder="/var/lib/atom-virt/templates/debian-12.qcow2" required></label>
+        <label>ISO для установки<input name="iso" placeholder="необязательно: /srv/iso/debian-12.iso"></label>
+        <label>Прошивка<select name="firmware">
+          <option value="bios">BIOS</option>
+          <option value="efi">UEFI (OVMF)</option>
+        </select></label>
+        <label class="inline"><input type="checkbox" name="secure_boot"> Secure Boot</label>
+        <label class="inline"><input type="checkbox" name="tpm"> TPM 2.0</label>
+        <label>Привязка vCPU<input name="pin_cpus" placeholder="2-5 — пусто = свободно"></label>
+        <label>Узел NUMA<input name="numa_node" placeholder="0 — пусто = любой"></label>
+        <label class="inline"><input type="checkbox" name="hugepages"> Hugepages</label>
+        <label>Память, МиБ<input name="memory_mib" type="number" min="128" step="128" value="1024"></label>
+        <label>vCPU<input name="vcpus" type="number" min="1" max="256" value="2"></label>
+        <label>Диск, ГиБ<input name="disk_gib" type="number" min="1" value="10"></label>
+        <label>Описание<input name="description" placeholder="необязательно"></label>
+      </div>
+      <div class="row end">
+        <button type="button" class="ghost" id="newtplcancel">Отмена</button>
+        <button type="submit">Добавить</button>
+      </div>
+    </form>
+
+    <table>
+      <thead><tr><th>Имя</th><th>Образ</th><th>Прошивка</th><th>vCPU</th><th>Память</th><th>Диск</th><th></th></tr></thead>
+      <tbody id="tpl-body"></tbody>
+    </table>
+    <p class="empty hidden" id="tpl-empty">Шаблонов нет. Добавьте базовый образ, чтобы создавать машины.</p>
+  </section>
+
+  <section id="tab-tasks" class="hidden">
+    <div class="row"><h2>Журнал операций</h2></div>
+    <table>
+      <thead><tr><th>Время</th><th>Операция</th><th>Объект</th><th>Статус</th><th>Длительность</th><th>Сообщение</th></tr></thead>
+      <tbody id="tasks-body"></tbody>
+    </table>
+    <p class="empty hidden" id="tasks-empty">Операций ещё не было.</p>
+  </section>  <section id="tab-users" class="hidden">
+    <div class="row">
+      <h2>Пользователи</h2>
+      <div class="spacer"></div>
+      <button id="newusertoggle">Добавить</button>
+    </div>
+
+    <form id="newuser" class="card hidden">
+      <div class="grid">
+        <label>Имя<input name="name" placeholder="i.ivanov" pattern="[a-z0-9][a-z0-9._-]*" required></label>
+        <label>Роль<select name="role">
+          <option value="operator">operator — машины и шаблоны</option>
+          <option value="viewer">viewer — только чтение</option>
+          <option value="admin">admin — всё</option>
+        </select></label>
+        <label>Пароль<input name="password" type="password" minlength="8" required></label>
+      </div>
+      <div class="row end">
+        <button type="button" class="ghost" id="newusercancel">Отмена</button>
+        <button type="submit">Создать</button>
+      </div>
+    </form>
+
+    <table>
+      <thead><tr><th>Имя</th><th>Роль</th><th>Источник</th><th>Создан</th><th></th></tr></thead>
+      <tbody id="users-body"></tbody>
+    </table>
+    <p class="empty hidden" id="users-empty">Пользователей нет.</p>
+
+    <div class="note">
+      admin — всё; operator — машины, снапшоты, клоны и шаблоны; viewer — только чтение.
+      Учётные записи пока локальные, интеграция с ALD/LDAP — следующий шаг.
+    </div>
+  </section>
+
+</main>
+
+<div id="login-overlay" class="console-overlay hidden">
+  <div class="console-window" style="width: 380px">
+    <div class="console-bar"><span class="console-title">Вход в atom-virt</span></div>
+    <div class="console-body">
+      <form id="login-form">
+        <label>Пользователь<input name="username" autocomplete="username" required></label>
+        <label>Пароль<input name="password" type="password" autocomplete="current-password" required></label>
+        <div class="row end" style="margin-top: 12px"><button type="submit">Войти</button></div>
+      </form>
+      <p class="empty hidden" id="login-error"></p>
+    </div>
+  </div>
+</div>
+
+<div id="snap-overlay" class="console-overlay hidden">
+  <div class="console-window" style="width: 640px">
+    <div class="console-bar">
+      <span class="console-title" id="snap-title">Снапшоты</span>
+      <div class="spacer"></div>
+      <button class="small" id="snap-new">Создать</button>
+      <button class="small ghost" id="snap-close">Закрыть</button>
+    </div>
+    <div class="console-body">
+      <div class="row">
+        <label class="inline"><input type="checkbox" id="snap-memory"> с памятью</label>
+        <label class="inline"><input type="checkbox" id="snap-quiesce"> заморозить ФС</label>
+      </div>
+      <table>
+        <thead><tr><th>Имя</th><th>Создан</th><th>Память</th><th>Текущий</th><th></th></tr></thead>
+        <tbody id="snap-body"></tbody>
+      </table>
+      <p class="empty hidden" id="snap-empty">Снапшотов нет.</p>
+      <div class="note">
+        «С памятью» возвращает машину ровно в то состояние, включая запущенные процессы. Без неё
+        откат похож на выдёргивание питания. «Заморозить ФС» просит гостевой агент сбросить буферы
+        — так снапшот получается консистентным.
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="console-overlay" class="console-overlay hidden">
+  <div class="console-window">
+    <div class="console-bar">
+      <span class="console-title" id="console-title">Консоль</span>
+      <span class="mono" id="console-status"></span>
+      <div class="spacer"></div>
+      <button class="small ghost" id="console-cad">Ctrl+Alt+Del</button>
+      <button class="small ghost" id="console-close">Закрыть</button>
+    </div>
+    <canvas id="console-canvas" tabindex="0"></canvas>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+<script src="/static/console.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

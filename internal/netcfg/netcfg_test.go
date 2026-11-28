@@ -1,0 +1,261 @@
+package netcfg
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const addrJSON = `[
+ {"ifname":"eno1","operstate":"UP","address":"aa:bb:cc:dd:ee:01","addr_info":[{"family":"inet","local":"10.0.0.10","prefixlen":24}]},
+ {"ifname":"eno2","operstate":"UP","address":"aa:bb:cc:dd:ee:02"},
+ {"ifname":"eno3","operstate":"DOWN"}
+]`
+
+type fakeRunner struct {
+	log     []string
+	respond func(name string, args []string) (string, error)
+}
+
+func (f *fakeRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	line := name + " " + strings.Join(args, " ")
+	f.log = append(f.log, line)
+
+	// State reads are answered first so a test only has to describe the
+	// commands it wants to fail.
+	if name == "ip" && len(args) >= 2 && args[0] == "-j" && args[1] == "addr" {
+		return []byte(addrJSON), nil
+	}
+	if name == "ip" && len(args) >= 3 && args[0] == "-j" && args[1] == "route" {
+		return []byte(`[{"dst":"default","gateway":"10.0.0.1","dev":"eno1"}]`), nil
+	}
+	if f.respond != nil {
+		out, err := f.respond(name, args)
+		return []byte(out), err
+	}
+	return nil, nil
+}
+
+func (f *fakeRunner) called(substr string) bool {
+	for _, line := range f.log {
+		if strings.Contains(line, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+func newTestManager(t *testing.T, run Runner, window time.Duration) (*Manager, string) {
+	t.Helper()
+	dir := t.TempDir()
+	conf := filepath.Join(dir, "interfaces.atom-virt")
+	return New(run, dir, conf, window), conf
+}
+
+func TestInterfaces(t *testing.T) {
+	m, _ := newTestManager(t, &fakeRunner{}, time.Minute)
+	ifaces, err := m.Interfaces(context.Background())
+	if err != nil {
+		t.Fatalf("interfaces: %v", err)
+	}
+	if len(ifaces) != 3 {
+		t.Fatalf("want 3 interfaces, got %d", len(ifaces))
+	}
+	if ifaces[0].Name != "eno1" || len(ifaces[0].Addresses) != 1 || ifaces[0].Addresses[0] != "10.0.0.10/24" {
+		t.Fatalf("unexpected first interface: %+v", ifaces[0])
+	}
+}
+
+func TestPlanVLAN(t *testing.T) {
+	m, _ := newTestManager(t, &fakeRunner{}, time.Minute)
+	plan, err := m.Plan(context.Background(), Request{Kind: KindVLAN, Parent: "eno1", VLANID: 100})
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	if plan.Request.Name != "eno1.100" {
+		t.Fatalf("vlan name was not derived: %q", plan.Request.Name)
+	}
+	joined := strings.Join(plan.Preview, "\n")
+	if !strings.Contains(joined, "ip link add link eno1 name eno1.100 type vlan id 100") {
+		t.Fatalf("unexpected preview:\n%s", joined)
+	}
+	if !strings.Contains(joined, "ip link set eno1.100 up") {
+		t.Fatalf("the interface is not brought up:\n%s", joined)
+	}
+	if len(plan.Warnings) == 0 {
+		t.Fatal("a host network change must carry a warning")
+	}
+}
+
+func TestPlanValidation(t *testing.T) {
+	m, _ := newTestManager(t, &fakeRunner{}, time.Minute)
+	cases := []struct {
+		name string
+		req  Request
+	}{
+		{"vlan on a missing parent", Request{Kind: KindVLAN, Parent: "eno9", VLANID: 10}},
+		{"vlan id out of range", Request{Kind: KindVLAN, Parent: "eno1", VLANID: 5000}},
+		{"bridge without ports", Request{Kind: KindBridge, Name: "vmbr0"}},
+		{"bridge on a missing port", Request{Kind: KindBridge, Name: "vmbr0", Ports: []string{"eno9"}}},
+		{"port is the bridge itself", Request{Kind: KindBridge, Name: "eno1", Ports: []string{"eno1"}}},
+		{"bad bond mode", Request{Kind: KindBond, Name: "bond0", Ports: []string{"eno2"}, Mode: "roundrobin"}},
+		{"address on a missing interface", Request{Kind: KindAddress, Interface: "eno9", Address: "10.0.0.5/24"}},
+		{"gateway outside the subnet", Request{Kind: KindAddress, Interface: "eno1", Address: "10.0.0.5/24", Gateway: "192.168.1.1"}},
+		{"unknown kind", Request{Kind: "switch"}},
+	}
+	for _, c := range cases {
+		if _, err := m.Plan(context.Background(), c.req); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: want ErrInvalid, got %v", c.name, err)
+		}
+	}
+}
+
+func TestApplyAndConfirm(t *testing.T) {
+	run := &fakeRunner{}
+	m, conf := newTestManager(t, run, time.Minute)
+
+	tx, err := m.Apply(context.Background(), Request{Kind: KindVLAN, Parent: "eno1", VLANID: 100})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if tx.State != StatePending {
+		t.Fatalf("state = %s, want pending", tx.State)
+	}
+	if !run.called("link add link eno1 name eno1.100 type vlan id 100") {
+		t.Fatalf("the vlan was not created: %v", run.log)
+	}
+	if _, ok := m.Pending(); !ok {
+		t.Fatal("a pending change was not recorded")
+	}
+
+	confirmed, err := m.Confirm(context.Background(), tx.ID)
+	if err != nil {
+		t.Fatalf("confirm: %v", err)
+	}
+	if confirmed.State != StateConfirmed {
+		t.Fatalf("state = %s, want confirmed", confirmed.State)
+	}
+	if _, ok := m.Pending(); ok {
+		t.Fatal("the window did not close")
+	}
+
+	raw, err := os.ReadFile(conf)
+	if err != nil {
+		t.Fatalf("the config fragment was not written: %v", err)
+	}
+	if !strings.Contains(string(raw), "vlan-raw-device eno1") {
+		t.Fatalf("unexpected fragment:\n%s", raw)
+	}
+	if len(m.Objects()) != 1 {
+		t.Fatalf("the object was not persisted: %+v", m.Objects())
+	}
+}
+
+func TestApplyRollback(t *testing.T) {
+	run := &fakeRunner{}
+	m, conf := newTestManager(t, run, time.Minute)
+
+	tx, err := m.Apply(context.Background(), Request{Kind: KindBridge, Name: "vmbr0", Ports: []string{"eno1"}})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if _, err := m.Rollback(context.Background(), tx.ID); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if !run.called("ip link del vmbr0") {
+		t.Fatalf("the bridge was not removed on rollback: %v", run.log)
+	}
+	if _, ok := m.Pending(); ok {
+		t.Fatal("the change is still pending after a rollback")
+	}
+	if _, err := os.Stat(conf); err == nil {
+		t.Fatal("a rolled back change must not be persisted")
+	}
+}
+
+func TestRollbackRestoresAddress(t *testing.T) {
+	run := &fakeRunner{}
+	m, _ := newTestManager(t, run, time.Minute)
+
+	tx, err := m.Apply(context.Background(), Request{
+		Kind: KindAddress, Interface: "eno1", Address: "10.0.0.50/24", Gateway: "10.0.0.1",
+	})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if !run.called("addr add 10.0.0.50/24 dev eno1") {
+		t.Fatalf("the new address was not set: %v", run.log)
+	}
+
+	if _, err := m.Rollback(context.Background(), tx.ID); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if !run.called("addr del 10.0.0.50/24 dev eno1") {
+		t.Fatalf("the new address was not removed: %v", run.log)
+	}
+	if !run.called("addr add 10.0.0.10/24 dev eno1") {
+		t.Fatalf("the old address was not restored: %v", run.log)
+	}
+	if !run.called("route replace default via 10.0.0.1 dev eno1") {
+		t.Fatalf("the old gateway was not restored: %v", run.log)
+	}
+}
+
+func TestWindowExpires(t *testing.T) {
+	run := &fakeRunner{}
+	m, _ := newTestManager(t, run, 40*time.Millisecond)
+
+	tx, err := m.Apply(context.Background(), Request{Kind: KindVLAN, Parent: "eno1", VLANID: 7})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := m.Pending(); !ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, ok := m.Pending(); ok {
+		t.Fatal("the change did not expire")
+	}
+	if !run.called("ip link del eno1.7") {
+		t.Fatalf("expiry did not roll the change back: %v", run.log)
+	}
+	_ = tx
+}
+
+func TestBusyWhilePending(t *testing.T) {
+	m, _ := newTestManager(t, &fakeRunner{}, time.Minute)
+	if _, err := m.Apply(context.Background(), Request{Kind: KindVLAN, Parent: "eno1", VLANID: 10}); err != nil {
+		t.Fatalf("first apply: %v", err)
+	}
+	if _, err := m.Apply(context.Background(), Request{Kind: KindVLAN, Parent: "eno1", VLANID: 11}); !errors.Is(err, ErrBusy) {
+		t.Fatalf("second apply: want ErrBusy, got %v", err)
+	}
+}
+
+func TestFailedStepUndoesEverything(t *testing.T) {
+	run := &fakeRunner{respond: func(name string, args []string) (string, error) {
+		if name == "ip" && len(args) > 0 && args[0] == "link" && len(args) > 2 && args[1] == "set" && args[2] == "eno1" {
+			return "RTNETLINK answers: Device or resource busy", errors.New("exit status 2")
+		}
+		return "", nil
+	}}
+	m, _ := newTestManager(t, run, time.Minute)
+
+	if _, err := m.Apply(context.Background(), Request{Kind: KindBridge, Name: "vmbr0", Ports: []string{"eno1"}}); err == nil {
+		t.Fatal("a failing step must fail the whole apply")
+	}
+	if !run.called("ip link del vmbr0") {
+		t.Fatalf("a half-applied change was left behind: %v", run.log)
+	}
+	if _, ok := m.Pending(); ok {
+		t.Fatal("a failed apply must not leave a pending transaction")
+	}
+}

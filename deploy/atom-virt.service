@@ -1,0 +1,33 @@
+[Unit]
+Description=atom-virt - KVM control plane
+Documentation=file:/usr/local/share/doc/atom-virt/README.md
+After=network-online.target libvirtd.service
+Wants=network-online.target
+Requires=libvirtd.service
+
+[Service]
+Type=simple
+User=atom-virt
+Group=atom-virt
+SupplementaryGroups=libvirt
+EnvironmentFile=-/etc/atom-virt/atom-virt.env
+ExecStart=/usr/local/bin/atom-virt \
+    -listen 0.0.0.0:8080 \
+    -data /var/lib/atom-virt \
+    -backend libvirt \
+    -libvirt-uri qemu:///system
+Restart=on-failure
+RestartSec=5
+
+# The control plane only writes its own data directory. Images are opened by
+# qemu, which runs under libvirtd's own confinement, not here.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/atom-virt
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

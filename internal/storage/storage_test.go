@@ -1,0 +1,237 @@
+package storage
+
+import (
+	"context"
+	"errors"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+)
+
+type fakeHost struct {
+	exists  map[string]bool
+	log     []string
+	respond func(name string, args []string) (string, error)
+}
+
+func (f *fakeHost) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	f.log = append(f.log, name+" "+strings.Join(args, " "))
+	if f.respond != nil {
+		out, err := f.respond(name, args)
+		return []byte(out), err
+	}
+	return nil, nil
+}
+
+func (f *fakeHost) Exists(path string) bool    { return f.exists[path] }
+func (f *fakeHost) MkdirAll(path string) error { return nil }
+func (f *fakeHost) DiskUsage(path string) (uint64, uint64, error) {
+	return 10 << 30, 20 << 30, nil
+}
+
+func (f *fakeHost) called(substr string) bool {
+	for _, line := range f.log {
+		if strings.Contains(line, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestValidate(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  Config
+		ok   bool
+	}{
+		{"dir ok", Config{Name: "local", Kind: KindDir, Path: "/var/lib/atom-virt/disks"}, true},
+		{"dir without path", Config{Name: "local", Kind: KindDir}, false},
+		{"iscsi ok", Config{Name: "san", Kind: KindISCSI, Path: "/mnt/san", Portal: "10.0.0.5:3260", Target: "iqn.2005-10.org.freenas.ctl:vm"}, true},
+		{"iscsi without portal", Config{Name: "san", Kind: KindISCSI, Path: "/mnt/san", Target: "iqn.x"}, false},
+		{"iscsi without target", Config{Name: "san", Kind: KindISCSI, Path: "/mnt/san", Portal: "10.0.0.5:3260"}, false},
+		{"iscsi without mount point", Config{Name: "san", Kind: KindISCSI, Portal: "10.0.0.5:3260", Target: "iqn.x"}, false},
+		{"unknown kind", Config{Name: "x", Kind: "ceph", Path: "/x"}, false},
+		{"name with space", Config{Name: "my disk", Kind: KindDir, Path: "/x"}, false},
+	}
+	for _, c := range cases {
+		err := c.cfg.Validate()
+		if c.ok && err != nil {
+			t.Errorf("%s: unexpected error %v", c.name, err)
+		}
+		if !c.ok && err == nil {
+			t.Errorf("%s: expected an error", c.name)
+		}
+		if err != nil && !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: error must wrap ErrInvalid, got %v", c.name, err)
+		}
+	}
+}
+
+func TestDevicePath(t *testing.T) {
+	got := DevicePath("10.0.0.5:3260", "iqn.2005-10.org.freenas.ctl:vm", 2)
+	want := "/dev/disk/by-path/ip-10.0.0.5:3260-iscsi-iqn.2005-10.org.freenas.ctl:vm-lun-2"
+	if got != want {
+		t.Fatalf("DevicePath = %s, want %s", got, want)
+	}
+
+	// A portal without a port defaults to 3260.
+	got = DevicePath("10.0.0.5", "iqn.test", 0)
+	if !strings.HasPrefix(got, "/dev/disk/by-path/ip-10.0.0.5:3260-") {
+		t.Fatalf("portal without a port was not normalised: %s", got)
+	}
+}
+
+func TestAttachISCSIMissingCommand(t *testing.T) {
+	cfg := Config{Name: "san", Kind: KindISCSI, Path: "/mnt/san", Portal: "10.0.0.5:3260", Target: "iqn.test"}
+	host := &fakeHost{respond: func(name string, args []string) (string, error) {
+		return "", &exec.Error{Name: name, Err: exec.ErrNotFound}
+	}}
+
+	_, err := New(host).Attach(context.Background(), cfg)
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("a missing iscsiadm must be a configuration error, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "open-iscsi") {
+		t.Fatalf("the error must say what to install, got %v", err)
+	}
+}
+
+func TestAttachISCSI(t *testing.T) {
+	cfg := Config{Name: "san", Kind: KindISCSI, Path: "/mnt/san", Portal: "10.0.0.5:3260", Target: "iqn.test"}
+	device := DevicePath(cfg.Portal, cfg.Target, 0)
+
+	host := &fakeHost{
+		exists: map[string]bool{device: true},
+		respond: func(name string, args []string) (string, error) {
+			switch name {
+			case "blkid":
+				return "ext4\n", nil
+			case "findmnt":
+				return "", nil // not mounted yet
+			}
+			return "", nil
+		},
+	}
+	m := New(host)
+	st, err := m.Attach(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	if !st.Active {
+		t.Fatal("datastore is not active after attach")
+	}
+	if st.Device != device {
+		t.Fatalf("device = %s, want %s", st.Device, device)
+	}
+	if st.Total == 0 {
+		t.Fatal("total space was not read")
+	}
+	for _, want := range []string{"sendtargets", "--login", "blkid", "mount"} {
+		if !host.called(want) {
+			t.Fatalf("expected %q to be called, log: %v", want, host.log)
+		}
+	}
+}
+
+func TestAttachRefusesUnformattedLUN(t *testing.T) {
+	cfg := Config{Name: "san", Kind: KindISCSI, Path: "/mnt/san", Portal: "10.0.0.5:3260", Target: "iqn.test"}
+	device := DevicePath(cfg.Portal, cfg.Target, 0)
+
+	host := &fakeHost{
+		exists: map[string]bool{device: true},
+		respond: func(name string, args []string) (string, error) {
+			if name == "blkid" {
+				return "", errors.New("exit status 2") // no signature
+			}
+			return "", nil
+		},
+	}
+	m := New(host)
+	_, err := m.Attach(context.Background(), cfg)
+	if err == nil {
+		t.Fatal("attaching an unformatted LUN must fail")
+	}
+	if !strings.Contains(err.Error(), "no filesystem") {
+		t.Fatalf("the error must say why, got %v", err)
+	}
+	if host.called("mount") {
+		t.Fatal("nothing may be mounted on an unformatted LUN")
+	}
+}
+
+func TestAttachWaitsForDevice(t *testing.T) {
+	cfg := Config{Name: "san", Kind: KindISCSI, Path: "/mnt/san", Portal: "10.0.0.5:3260", Target: "iqn.test"}
+
+	host := &fakeHost{exists: map[string]bool{}} // udev never publishes it
+	m := New(host)
+	m.deviceWait = 50 * time.Millisecond
+
+	start := time.Now()
+	if _, err := m.Attach(context.Background(), cfg); err == nil {
+		t.Fatal("expected an error when the LUN never appears")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("the wait was not bounded: %s", elapsed)
+	}
+}
+
+func TestDetachISCSI(t *testing.T) {
+	cfg := Config{Name: "san", Kind: KindISCSI, Path: "/mnt/san", Portal: "10.0.0.5:3260", Target: "iqn.test"}
+	device := DevicePath(cfg.Portal, cfg.Target, 0)
+
+	host := &fakeHost{
+		exists: map[string]bool{device: true},
+		respond: func(name string, args []string) (string, error) {
+			if name == "findmnt" {
+				return "/mnt/san\n", nil
+			}
+			return "", nil
+		},
+	}
+	m := New(host)
+	if err := m.Detach(context.Background(), cfg); err != nil {
+		t.Fatalf("detach: %v", err)
+	}
+	if !host.called("umount /mnt/san") {
+		t.Fatalf("umount was not called: %v", host.log)
+	}
+	if !host.called("--logout") {
+		t.Fatalf("iscsi logout was not called: %v", host.log)
+	}
+}
+
+func TestAttachDir(t *testing.T) {
+	cfg := Config{Name: "local", Kind: KindDir, Path: "/var/lib/atom-virt/disks"}
+	host := &fakeHost{exists: map[string]bool{cfg.Path: true}}
+	m := New(host)
+
+	st, err := m.Attach(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("attach dir: %v", err)
+	}
+	if !st.Active {
+		t.Fatal("a directory datastore is always active")
+	}
+}
+
+func TestParseSize(t *testing.T) {
+	cases := map[string]uint64{
+		"10G":  10 << 30,
+		"512M": 512 << 20,
+		"1T":   1 << 40,
+		"100":  100,
+	}
+	for in, want := range cases {
+		got, err := ParseSize(in)
+		if err != nil {
+			t.Fatalf("%s: %v", in, err)
+		}
+		if got != want {
+			t.Fatalf("%s = %d, want %d", in, got, want)
+		}
+	}
+	if _, err := ParseSize(""); err == nil {
+		t.Fatal("an empty size must fail")
+	}
+}

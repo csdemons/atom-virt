@@ -1,0 +1,54 @@
+# Package definition for nfpm (https://nfpm.goreleaser.com).
+# `make deb` renders this into dist/atom-virt_<version>_amd64.deb.
+name: atom-virt
+arch: amd64
+platform: linux
+version: ${VERSION}
+section: admin
+priority: optional
+maintainer: atom-virt maintainers
+description: |
+  Control plane for KVM: virtual machines, networks, datastores,
+  backups and host networking, with a web UI and a REST API.
+vendor: atom-virt
+homepage: https://github.com/csdemons/atom-virt
+license: MIT
+
+depends:
+  - libvirt-daemon-system
+  - qemu-system-x86
+  - qemu-utils
+  - ovmf
+  - swtpm
+  - open-iscsi
+  - ldap-utils
+
+contents:
+  - src: ./bin/atom-virt
+    dst: /usr/local/bin/atom-virt
+    file_info:
+      mode: 0755
+  - src: ./deploy/atom-virt.service
+    dst: /lib/systemd/system/atom-virt.service
+    file_info:
+      mode: 0644
+  - src: ./packaging/atom-virt.env.example
+    dst: /etc/atom-virt/atom-virt.env
+    type: config|noreplace
+    file_info:
+      mode: 0600
+  - src: ./README.md
+    dst: /usr/share/doc/atom-virt/README.md
+    file_info:
+      mode: 0644
+  - src: ./docs
+    dst: /usr/share/doc/atom-virt/docs
+    type: tree
+  - src: ./LICENSE
+    dst: /usr/share/doc/atom-virt/LICENSE
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: ./packaging/postinstall.sh
+  preremove: ./packaging/preremove.sh

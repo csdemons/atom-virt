@@ -1,0 +1,237 @@
+// Command atom-virt is a small control plane for KVM: one binary that serves a
+// web UI, a REST API and Prometheus metrics on top of libvirt.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"atom-virt/internal/api"
+	"atom-virt/internal/auth"
+	"atom-virt/internal/metrics"
+	"atom-virt/internal/netcfg"
+	"atom-virt/internal/storage"
+	"atom-virt/internal/store"
+	"atom-virt/internal/virt"
+	"atom-virt/internal/virt/fake"
+	"atom-virt/internal/virt/libvirt"
+	"atom-virt/web"
+)
+
+// version is overridden at build time:
+// go build -ldflags "-X main.version=$(git describe --tags --always)"
+var version = "0.1.0-dev"
+
+func main() {
+	var (
+		listenAddr = flag.String("listen", "127.0.0.1:8080", "address to listen on")
+		dataDir    = flag.String("data", "./data", "directory for metadata and disk images")
+		backend    = flag.String("backend", "auto", "hypervisor backend: auto, fake or libvirt")
+		libvirtURI = flag.String("libvirt-uri", "qemu:///system", "libvirt connection URI")
+		token      = flag.String("token", os.Getenv("ATOM_VIRT_TOKEN"), "bearer token the API requires; empty disables authentication")
+		shutdownTO = flag.Duration("shutdown-timeout", 60*time.Second, "how long to wait for a guest to power off")
+		netWindow  = flag.Duration("net-window", 2*time.Minute, "how long a host network change waits for confirmation before rolling back")
+		netConf    = flag.String("net-config", "/etc/network/interfaces.d/atom-virt", "ifupdown fragment generated for confirmed host networks")
+		backupDir  = flag.String("backup-dir", "", "where VM archives are written; empty means <data>/backups, point it at an NFS mount to keep them elsewhere")
+
+		ldapURL     = flag.String("ldap-url", "", "LDAP/ALD URL, e.g. ldaps://dc1.example.ru:636; empty disables directory login")
+		ldapBase    = flag.String("ldap-base", "", "base DN for the user search, e.g. dc=example,dc=ru")
+		ldapBindDN  = flag.String("ldap-bind-dn", "", "service account DN used for the search")
+		ldapBindPwd = flag.String("ldap-bind-password", os.Getenv("ATOM_VIRT_LDAP_PASSWORD"), "service account password (prefer the environment variable)")
+		ldapFilter  = flag.String("ldap-user-filter", "(sAMAccountName=%s)", "user filter; %s is replaced with the escaped login")
+		ldapAdmin   = flag.String("ldap-admin-group", "", "group DN that grants the admin role")
+		ldapOper    = flag.String("ldap-operator-group", "", "group DN that grants the operator role")
+		ldapDefault = flag.String("ldap-default-role", "viewer", "role of an authenticated user with no mapped group")
+	)
+	flag.Parse()
+
+	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
+	log.SetPrefix("atom-virt: ")
+
+	hv, err := selectBackend(*backend, *libvirtURI)
+	if err != nil {
+		log.Fatalf("hypervisor: %v", err)
+	}
+	defer closeBackend(hv)
+
+	if err := os.MkdirAll(filepath.Join(*dataDir, "disks"), 0o755); err != nil {
+		log.Fatalf("create data directory: %v", err)
+	}
+	st, err := store.Open(*dataDir)
+	if err != nil {
+		log.Fatalf("metadata: %v", err)
+	}
+	node, err := os.Hostname()
+	if err != nil || node == "" {
+		node = "atom-virt"
+	}
+
+	// One collector, one hub: every connected dashboard sees the same samples.
+	hub := metrics.NewHub()
+	collector := metrics.NewCollector(hv)
+	collectCtx, stopCollector := context.WithCancel(context.Background())
+	defer stopCollector()
+	go hub.Run(collectCtx, time.Second, collector.Sample)
+	// Disks always live in a datastore. "local" is the built-in one; iSCSI
+	// datastores are attached at startup and re-attached by the operator if the
+	// array was not reachable yet.
+	dsm := storage.New(storage.ExecHost{})
+	local, ok := st.GetDatastore("local")
+	if !ok {
+		local = storage.Config{Name: "local", Kind: storage.KindDir, Path: filepath.Join(*dataDir, "disks")}
+	}
+	if _, err := dsm.Attach(context.Background(), local); err != nil {
+		log.Fatalf("local datastore: %v", err)
+	}
+	if err := st.PutDatastore(local); err != nil {
+		log.Fatalf("record local datastore: %v", err)
+	}
+	go attachDatastores(st, dsm)
+
+	netmgr := netcfg.New(netcfg.ExecRunner{}, *dataDir, *netConf, *netWindow)
+
+	// Directory login is optional and additive: local accounts keep working,
+	// and a local account always wins over a directory user with the same name.
+	var directory *auth.LDAP
+	if *ldapURL != "" {
+		directory = auth.NewLDAP(auth.LDAPConfig{
+			URL:           *ldapURL,
+			BaseDN:        *ldapBase,
+			BindDN:        *ldapBindDN,
+			BindPassword:  *ldapBindPwd,
+			UserFilter:    *ldapFilter,
+			AdminGroup:    *ldapAdmin,
+			OperatorGroup: *ldapOper,
+			DefaultRole:   auth.Role(*ldapDefault),
+		}, auth.ExecRunner{})
+		log.Printf("LDAP включён: %s, база %s, роль по умолчанию %s", *ldapURL, *ldapBase, *ldapDefault)
+	}
+
+	handler := api.New(api.Config{
+		NodeName:        node,
+		DataDir:         *dataDir,
+		BackupDir:       *backupDir,
+		Token:           *token,
+		ShutdownTimeout: *shutdownTO,
+		Version:         version,
+	}, api.Deps{
+		Hypervisor: hv,
+		Store:      st,
+		Hub:        hub,
+		Storage:    dsm,
+		Net:        netmgr,
+		Directory:  directory,
+		Web:        web.Assets,
+	})
+
+	// The first start creates an administrator and prints the password once.
+	if name, password, err := handler.EnsureAdmin(); err != nil {
+		log.Fatalf("bootstrap administrator: %v", err)
+	} else if password != "" {
+		log.Printf("создан администратор %q с паролем %q", name, password)
+		log.Printf("пароль показан один раз: войдите и смените его")
+	}
+
+	schedCtx, stopScheduler := context.WithCancel(context.Background())
+	defer stopScheduler()
+	go handler.RunBackupSchedules(schedCtx)
+
+	if *token == "" && !isLoopback(*listenAddr) && handler.AuthEnabled() {
+		log.Printf("WARNING: API доступен не только с localhost; вход по паролю и токену включён")
+	}
+
+	httpSrv := &http.Server{
+		Addr:              *listenAddr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-stop
+		log.Printf("shutting down")
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(ctx)
+	}()
+
+	log.Printf("listening on http://%s (backend %s, data %s)", *listenAddr, hv.Name(), *dataDir)
+	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatalf("http server: %v", err)
+	}
+	log.Printf("stopped")
+}
+
+// attachDatastores reconnects iSCSI datastores after a restart. It runs in the
+// background: a SAN that is unreachable must not stop the control plane.
+func attachDatastores(st *store.Store, dsm *storage.Manager) {
+	for _, cfg := range st.ListDatastores() {
+		if cfg.Kind != storage.KindISCSI {
+			continue
+		}
+		if dsm.Status(context.Background(), cfg).Active {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		status, err := dsm.Attach(ctx, cfg)
+		cancel()
+		if err != nil {
+			log.Printf("WARNING: datastore %s is not attached: %v", cfg.Name, err)
+			continue
+		}
+		log.Printf("datastore %s attached at %s", status.Name, status.Path)
+	}
+}
+
+func selectBackend(name, uri string) (virt.Backend, error) {
+	switch name {
+	case "fake":
+		log.Printf("using the in-memory fake backend")
+		return fake.New(), nil
+	case "libvirt":
+		return libvirt.New(uri)
+	case "auto":
+		b, err := libvirt.New(uri)
+		if err == nil {
+			log.Printf("using libvirt at %s", uri)
+			return b, nil
+		}
+		log.Printf("libvirt is not available (%v); falling back to the fake backend", err)
+		return fake.New(), nil
+	default:
+		return nil, fmt.Errorf("unknown backend %q: want auto, fake or libvirt", name)
+	}
+}
+
+func closeBackend(hv virt.Backend) {
+	if c, ok := hv.(io.Closer); ok {
+		if err := c.Close(); err != nil {
+			log.Printf("close hypervisor: %v", err)
+		}
+	}
+}
+
+func isLoopback(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	switch host {
+	case "127.0.0.1", "::1", "localhost", "":
+		return true
+	}
+	return false
+}

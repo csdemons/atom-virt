@@ -1,0 +1,513 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>atom-virt — макет vCenter-уровня</title>
+<style>
+:root {
+  --bg: #0f1216; --panel: #161b22; --panel-2: #1c232c; --line: #2a3340;
+  --text: #e6edf3; --muted: #8b98a5;
+  --accent: #4f8cff; --ok: #3fb950; --warn: #d29922; --err: #f85149;
+  --radius: 10px;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 14px/1.5 -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+.topbar {
+  display: flex; align-items: center; gap: 12px;
+  padding: 11px 18px; border-bottom: 1px solid var(--line); background: var(--panel);
+}
+.brand { font-weight: 650; display: flex; align-items: center; gap: 9px; white-space: nowrap; }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); }
+.spacer { flex: 1; }
+.chip {
+  font-size: 11.5px; padding: 2px 8px; border-radius: 999px;
+  border: 1px solid var(--line); color: var(--muted); white-space: nowrap;
+}
+.chip.demo { color: var(--accent); border-color: #23395f; background: #101a2b; }
+.chip.plan { color: var(--warn); border-color: #4a3a12; background: #241d0c; }
+.chip.ok { color: var(--ok); border-color: #1f4429; background: #10251a; }
+
+select.dc, input.search {
+  background: var(--bg); border: 1px solid var(--line); color: var(--text);
+  border-radius: 8px; padding: 7px 10px; font: inherit;
+}
+input.search { width: 260px; }
+.user { font-size: 12.5px; color: var(--muted); }
+
+.shell { display: flex; align-items: stretch; min-height: calc(100vh - 52px); }
+
+aside.tree {
+  width: 258px; flex: 0 0 258px; border-right: 1px solid var(--line);
+  background: var(--panel); padding: 12px 8px; font-size: 13px;
+}
+.tree-title {
+  font-size: 11px; text-transform: uppercase; letter-spacing: .6px;
+  color: var(--muted); padding: 4px 10px 8px;
+}
+.tree ul { list-style: none; margin: 0; padding: 0; }
+.tree li { padding: 5px 10px; border-radius: 7px; color: var(--muted); cursor: pointer; }
+.tree li:hover { background: var(--panel-2); color: var(--text); }
+.tree li.active { background: #17233a; color: var(--text); border-left: 2px solid var(--accent); }
+.tree li .count {
+  float: right; font-size: 11px; color: var(--muted);
+  background: var(--bg); border: 1px solid var(--line);
+  border-radius: 999px; padding: 0 7px;
+}
+.tree .group { margin-top: 8px; }
+.tree .sub { padding-left: 24px; font-size: 12.5px; }
+
+main { flex: 1; padding: 18px 22px 40px; min-width: 0; }
+.crumbs { color: var(--muted); font-size: 12.5px; margin-bottom: 10px; }
+.crumbs b { color: var(--text); font-weight: 550; }
+
+.subtabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 18px; flex-wrap: wrap; }
+.stab {
+  background: none; border: 0; border-bottom: 2px solid transparent;
+  color: var(--muted); padding: 8px 13px; cursor: pointer; font: inherit;
+  border-radius: 8px 8px 0 0;
+}
+.stab:hover { color: var(--text); background: var(--panel-2); }
+.stab.active { color: var(--text); border-bottom-color: var(--accent); }
+
+h2 { font-size: 15px; font-weight: 600; margin: 0; }
+h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); font-weight: 600; margin: 0 0 10px; }
+.row { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
+
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 18px; }
+.kpi { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; }
+.kpi-label { font-size: 11.5px; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); }
+.kpi-value { font-size: 21px; font-weight: 600; margin-top: 3px; font-variant-numeric: tabular-nums; }
+.kpi-sub { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+.cols { display: grid; grid-template-columns: 1.15fr 1fr; gap: 14px; margin-bottom: 18px; }
+@media (max-width: 1100px) { .cols { grid-template-columns: 1fr; } }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; }
+.card + .card { margin-top: 14px; }
+
+table {
+  width: 100%; border-collapse: collapse; background: var(--panel);
+  border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; margin-bottom: 16px;
+}
+th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: middle; font-size: 13px; }
+th { font-size: 11.5px; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); font-weight: 600; }
+tr:last-child td { border-bottom: 0; }
+tbody tr:hover { background: var(--panel-2); }
+.mono { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 12.5px; color: var(--muted); }
+.muted { color: var(--muted); }
+
+.badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; border: 1px solid var(--line); white-space: nowrap; }
+.badge.running { color: var(--ok); border-color: #1f4429; background: #10251a; }
+.badge.shutoff { color: var(--muted); }
+.badge.warn { color: var(--warn); border-color: #4a3a12; background: #241d0c; }
+.badge.err { color: var(--err); border-color: #4a1f1f; background: #241010; }
+
+.bar { height: 6px; background: #0b0f14; border-radius: 999px; overflow: hidden; margin-top: 6px; min-width: 90px; }
+.bar > i { display: block; height: 100%; background: var(--accent); }
+.bar.ok > i { background: var(--ok); }
+.bar.warn > i { background: var(--warn); }
+.bar.err > i { background: var(--err); }
+
+.alert { display: flex; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
+.alert:last-child { border-bottom: 0; }
+.alert .ico { width: 16px; flex: 0 0 16px; text-align: center; }
+.alert .ico.err { color: var(--err); }
+.alert .ico.warn { color: var(--warn); }
+.alert .when { color: var(--muted); font-size: 12px; }
+
+.checks { display: flex; flex-direction: column; gap: 8px; }
+.check { display: flex; align-items: center; gap: 9px; font-size: 13px; }
+.check .mark { width: 18px; text-align: center; font-weight: 700; }
+.check .mark.ok { color: var(--ok); }
+.check .mark.warn { color: var(--warn); }
+.check .mark.err { color: var(--err); }
+
+button {
+  background: var(--accent); color: #fff; border: 0; border-radius: 8px;
+  padding: 8px 14px; font: inherit; cursor: pointer;
+}
+button:hover { filter: brightness(1.08); }
+button.ghost { background: transparent; border: 1px solid var(--line); color: var(--text); }
+button.small { padding: 4px 9px; font-size: 12.5px; }
+button:disabled { opacity: .45; cursor: not-allowed; }
+
+.hint {
+  border: 1px solid var(--line); border-left: 3px solid var(--accent);
+  background: var(--panel-2); border-radius: 8px; padding: 10px 13px;
+  color: var(--muted); font-size: 12.5px; margin-bottom: 16px;
+}
+.hint code { color: var(--text); }
+.warnbox {
+  border: 1px solid #4a3a12; border-left: 3px solid var(--warn);
+  background: #1d1809; border-radius: 8px; padding: 10px 13px; font-size: 12.5px; margin-bottom: 16px;
+}
+.hidden { display: none !important; }
+
+.toast {
+  position: fixed; right: 20px; bottom: 20px;
+  background: var(--panel-2); border: 1px solid var(--line); border-left: 3px solid var(--accent);
+  padding: 11px 15px; border-radius: 8px; max-width: 420px; box-shadow: 0 10px 30px rgba(0,0,0,.5);
+}
+footer { padding: 14px 22px 26px; color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--line); }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="brand"><span class="dot"></span>atom-virt</div>
+  <span class="chip demo">макет vCenter-уровня</span>
+  <select class="dc">
+    <option>DC-Москва</option>
+    <option>DC-СПб</option>
+  </select>
+  <input class="search" placeholder="Поиск: ВМ, хост, датастор, сеть…">
+  <div class="spacer"></div>
+  <span class="badge warn">2 предупреждения</span>
+  <span class="user">Дмитрий · ALD</span>
+</div>
+
+<div class="shell">
+  <aside class="tree">
+    <div class="tree-title">Инвентарь</div>
+    <ul>
+      <li>▾ DC-Москва</li>
+      <li class="sub active" style="margin-left:8px">▾ Кластер PROD <span class="count">3</span></li>
+      <li class="sub" style="margin-left:32px">kvm-01 <span class="count">14</span></li>
+      <li class="sub" style="margin-left:32px">kvm-02 <span class="count">16</span></li>
+      <li class="sub" style="margin-left:32px">kvm-03 <span class="count">12</span></li>
+      <li class="sub" style="margin-left:32px">▸ Ресурсные пулы</li>
+      <li class="sub" style="margin-left:8px">▸ Кластер TEST <span class="count">2</span></li>
+      <li class="group">Хранилища <span class="count">4</span></li>
+      <li>Сети <span class="count">6</span></li>
+      <li class="group">Шаблоны <span class="count">5</span></li>
+      <li>Задачи</li>
+      <li class="group">Администрирование</li>
+      <li class="sub" style="margin-left:24px">Роли и права</li>
+      <li class="sub" style="margin-left:24px">Пользователи ALD</li>
+      <li class="sub" style="margin-left:24px">Журнал аудита</li>
+    </ul>
+  </aside>
+
+  <main>
+    <div class="crumbs">DC-Москва / <b>Кластер PROD</b></div>
+    <nav class="subtabs">
+      <button class="stab active" data-s="sum">Сводка</button>
+      <button class="stab" data-s="hosts">Хосты</button>
+      <button class="stab" data-s="mig">Миграция <span class="chip plan">план</span></button>
+      <button class="stab" data-s="perm">Права</button>
+      <button class="stab" data-s="tasks">Задачи</button>
+    </nav>
+
+    <!-- Сводка -->
+    <section id="p-sum">
+      <div class="kpis">
+        <div class="kpi">
+          <div class="kpi-label">Хосты</div>
+          <div class="kpi-value">3 / 3</div>
+          <div class="kpi-sub">0 в обслуживании</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Виртуальные машины</div>
+          <div class="kpi-value">42</div>
+          <div class="kpi-sub">38 работает · 4 выключены</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">CPU</div>
+          <div class="kpi-value">68%</div>
+          <div class="kpi-sub">218 из 320 ядер</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Память</div>
+          <div class="kpi-value">74%</div>
+          <div class="kpi-sub">238 из 320 ГиБ</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Хранилище</div>
+          <div class="kpi-value">12.4 ТБ</div>
+          <div class="kpi-sub">из 18 ТБ · 69%</div>
+        </div>
+      </div>
+
+      <div class="cols">
+        <div class="card">
+          <h3>Распределение по хостам</h3>
+          <table style="margin-bottom:0;background:transparent;border:0">
+            <thead><tr><th>Хост</th><th>ВМ</th><th>CPU</th><th>Память</th></tr></thead>
+            <tbody>
+              <tr>
+                <td class="mono">kvm-01</td><td>14</td>
+                <td>71%<div class="bar warn"><i style="width:71%"></i></div></td>
+                <td>76%<div class="bar warn"><i style="width:76%"></i></div></td>
+              </tr>
+              <tr>
+                <td class="mono">kvm-02</td><td>16</td>
+                <td>82%<div class="bar err"><i style="width:82%"></i></div></td>
+                <td>88%<div class="bar err"><i style="width:88%"></i></div></td>
+              </tr>
+              <tr>
+                <td class="mono">kvm-03</td><td>12</td>
+                <td>51%<div class="bar ok"><i style="width:51%"></i></div></td>
+                <td>58%<div class="bar ok"><i style="width:58%"></i></div></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="card">
+          <h3>Состояние кластера</h3>
+          <div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px dashed rgba(255,255,255,.06)">
+            <span class="muted">HA</span><b>включён · admission control 25%</b>
+          </div>
+          <div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px dashed rgba(255,255,255,.06)">
+            <span class="muted">DRS</span><b>выключен · миграции вручную</b>
+          </div>
+          <div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px dashed rgba(255,255,255,.06)">
+            <span class="muted">EVC baseline</span><b>x86-64-v3</b>
+          </div>
+          <div style="display:flex;justify-content:space-between;padding:5px 0">
+            <span class="muted">Общее хранилище</span><b>cetrafs-lab · 18 ТБ</b>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Предупреждения</h3>
+        <div class="alert">
+          <span class="ico err">●</span>
+          <div>
+            <div>kvm-02: потерян путь к хранилищу (2 из 4 путей)</div>
+            <div class="when">8 минут назад · host.kvm-02 · MultipathDegraded</div>
+          </div>
+        </div>
+        <div class="alert">
+          <span class="ico warn">●</span>
+          <div>
+            <div>db-01: цепочка снапшотов 14 уровней — деградация записи</div>
+            <div class="when">1 час назад · vm.db-01 · SnapshotChainDeep</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="hint">
+        Кластерные показатели — это агрегаты по хостам. В одноузловом atom-virt им соответствуют
+        те же плитки, но по одному хосту; здесь появляется уровень, которого раньше не было.
+      </div>
+    </section>
+
+    <!-- Хосты -->
+    <section id="p-hosts" class="hidden">
+      <div class="row"><h2>Хосты кластера</h2><div class="spacer"></div><button class="ghost">Добавить хост</button></div>
+      <table>
+        <thead><tr><th>Хост</th><th>Состояние</th><th>Версия</th><th>ВМ</th><th>CPU</th><th>Память</th><th>Аптайм</th><th></th></tr></thead>
+        <tbody>
+          <tr>
+            <td class="mono">kvm-01<div class="muted">10.10.4.11</div></td>
+            <td><span class="badge running">connected</span></td>
+            <td>Astra 1.8 · QEMU 7.2</td><td>14</td>
+            <td>71%<div class="bar warn"><i style="width:71%"></i></div></td>
+            <td>76%<div class="bar warn"><i style="width:76%"></i></div></td>
+            <td>64 д</td>
+            <td><button class="small ghost" data-demo>В обслуживание</button></td>
+          </tr>
+          <tr>
+            <td class="mono">kvm-02<div class="muted">10.10.4.12</div></td>
+            <td><span class="badge warn">degraded</span></td>
+            <td>Astra 1.8 · QEMU 7.2</td><td>16</td>
+            <td>82%<div class="bar err"><i style="width:82%"></i></div></td>
+            <td>88%<div class="bar err"><i style="width:88%"></i></div></td>
+            <td>64 д</td>
+            <td><button class="small ghost" data-demo>В обслуживание</button></td>
+          </tr>
+          <tr>
+            <td class="mono">kvm-03<div class="muted">10.10.4.13</div></td>
+            <td><span class="badge running">connected</span></td>
+            <td>Astra 1.8 · QEMU 7.2</td><td>12</td>
+            <td>51%<div class="bar ok"><i style="width:51%"></i></div></td>
+            <td>58%<div class="bar ok"><i style="width:58%"></i></div></td>
+            <td>61 д</td>
+            <td><button class="small ghost" data-demo>В обслуживание</button></td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="warnbox">
+        «В обслуживание» — это не выключение хоста: панель сначала мигрирует все VM, проверяя,
+        что каждая переезжает без простоя, и только потом разрешает остановку. В макете показан
+        сценарий, который нужно проектировать первым.
+      </div>
+    </section>
+
+    <!-- Миграция -->
+    <section id="p-mig" class="hidden">
+      <div class="row"><h2>Миграция виртуальной машины</h2><span class="chip plan">план</span></div>
+
+      <div class="cols">
+        <div class="card">
+          <h3>Что мигрируем</h3>
+          <table style="margin-bottom:0;background:transparent;border:0">
+            <thead><tr><th>ВМ</th><th>Хост</th><th>Хранилище</th><th>Память</th></tr></thead>
+            <tbody>
+              <tr><td>web-01</td><td class="mono">kvm-01</td><td class="mono">cetrafs-lab</td><td>4 ГиБ</td></tr>
+            </tbody>
+          </table>
+          <div class="checks" style="margin-top:14px">
+            <div class="check"><span class="mark ok">✓</span> CPU-модель совместима (host-model, EVC x86-64-v3)</div>
+            <div class="check"><span class="mark ok">✓</span> Общее хранилище: диск виден на обоих хостах</div>
+            <div class="check"><span class="mark ok">✓</span> Сеть vmbr100 есть на kvm-03</div>
+            <div class="check"><span class="mark warn">!</span> Свободной памяти на kvm-03 останется 12% — риск свопа</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Куда</h3>
+          <table style="margin-bottom:0;background:transparent;border:0">
+            <thead><tr><th>Хост</th><th>CPU</th><th>Память</th><th>Простой</th></tr></thead>
+            <tbody>
+              <tr>
+                <td class="mono">kvm-02</td>
+                <td>82%<div class="bar err"><i style="width:82%"></i></div></td>
+                <td>88%<div class="bar err"><i style="width:88%"></i></div></td>
+                <td class="muted">—</td>
+              </tr>
+              <tr>
+                <td class="mono">kvm-03</td>
+                <td>51%<div class="bar ok"><i style="width:51%"></i></div></td>
+                <td>58%<div class="bar ok"><i style="width:58%"></i></div></td>
+                <td><span class="badge running">~120 мс</span></td>
+              </tr>
+            </tbody>
+          </table>
+          <div class="row" style="justify-content:flex-end;margin:14px 0 0">
+            <button class="ghost" data-demo>Отмена</button>
+            <button data-demo>Мигрировать на kvm-03</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Два сценария, которые нельзя смешивать</h3>
+        <table style="margin-bottom:0">
+          <thead><tr><th>Хранилище VM</th><th>Что происходит</th><th>Простой</th></tr></thead>
+          <tbody>
+            <tr>
+              <td>общее (cetrafs, NFS, SAN)</td>
+              <td>переезжает только память и состояние CPU; диск остаётся на месте</td>
+              <td><span class="badge running">десятки миллисекунд</span></td>
+            </tr>
+            <tr>
+              <td>локальное (local-lvm, local-dir)</td>
+              <td>сначала копируется диск, потом короткая остановка и переезд</td>
+              <td><span class="badge warn">десятки секунд – минуты</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="hint">
+        Поэтому проверка совместимости — не украшение, а обязательный шаг: она отвечает на вопрос
+        «почему нельзя», а не просто блокирует кнопку. Здесь же станет видно, зачем нужен общий
+        датастор — и почему эксперимент с cetrafs был не зря.
+      </div>
+    </section>
+
+    <!-- Права -->
+    <section id="p-perm" class="hidden">
+      <div class="row"><h2>Роли и права</h2><div class="spacer"></div><button class="ghost" data-demo>Новая роль</button></div>
+      <table>
+        <thead><tr><th>Роль</th><th>Датацентр</th><th>Кластер</th><th>Хост</th><th>ВМ</th><th>Хранилище</th></tr></thead>
+        <tbody>
+          <tr><td>Администратор</td><td>полный</td><td>полный</td><td>полный</td><td>полный</td><td>полный</td></tr>
+          <tr><td>Оператор ВМ</td><td class="muted">—</td><td>чтение</td><td>чтение</td><td>создание, старт, стоп</td><td>чтение</td></tr>
+          <tr><td>Дежурный</td><td class="muted">—</td><td>чтение</td><td>чтение</td><td>старт, стоп, консоль</td><td class="muted">—</td></tr>
+          <tr><td>Аудит</td><td>чтение</td><td>чтение</td><td>чтение</td><td>чтение</td><td>чтение</td></tr>
+        </tbody>
+      </table>
+
+      <table>
+        <thead><tr><th>Пользователь</th><th>Источник</th><th>Роль</th><th>Область</th></tr></thead>
+        <tbody>
+          <tr><td>dmitry</td><td class="mono">ALD · domain admins</td><td>Администратор</td><td>DC-Москва</td></tr>
+          <tr><td>o.ivanova</td><td class="mono">ALD · vm-operators</td><td>Оператор ВМ</td><td>Кластер PROD</td></tr>
+          <tr><td>s.ptr</td><td class="mono">ALD · duty</td><td>Дежурный</td><td>Кластер PROD</td></tr>
+          <tr><td>audit</td><td class="mono">локальный</td><td>Аудит</td><td>DC-Москва</td></tr>
+        </tbody>
+      </table>
+
+      <div class="hint">
+        Права наследуются вниз по дереву, явный запрет побеждает наследование. Всё это требует
+        <code>ALD/LDAP</code> и нормальной модели объектов — поэтому одним токеном, как в
+        одноузловой версии, здесь не обойтись.
+      </div>
+    </section>
+
+    <!-- Задачи -->
+    <section id="p-tasks" class="hidden">
+      <div class="row"><h2>Задачи кластера</h2><div class="spacer"></div><span class="mono">все хосты</span></div>
+      <table>
+        <thead><tr><th>Время</th><th>Объект</th><th>Операция</th><th>Хост</th><th>Пользователь</th><th>Статус</th><th>Длительность</th></tr></thead>
+        <tbody>
+          <tr><td class="mono">22:41:07</td><td>web-01</td><td>vm.migrate</td><td class="mono">kvm-01 → kvm-03</td><td>dmitry</td><td><span class="badge running">done</span></td><td>1.2 с</td></tr>
+          <tr><td class="mono">22:39:54</td><td>db-01</td><td>vm.snapshot</td><td class="mono">kvm-02</td><td>o.ivanova</td><td><span class="badge err">failed</span></td><td>41 мс</td></tr>
+          <tr><td class="mono">22:35:12</td><td>test-01</td><td>vm.create</td><td class="mono">kvm-03</td><td>o.ivanova</td><td><span class="badge running">done</span></td><td>2.4 с</td></tr>
+          <tr><td class="mono">22:31:00</td><td>kvm-02</td><td>host.degraded</td><td class="mono">kvm-02</td><td class="muted">система</td><td><span class="badge warn">warning</span></td><td class="muted">—</td></tr>
+          <tr><td class="mono">22:20:44</td><td>cetrafs-lab</td><td>storage.path-lost</td><td class="mono">kvm-02</td><td class="muted">система</td><td><span class="badge err">error</span></td><td class="muted">—</td></tr>
+        </tbody>
+      </table>
+
+      <div class="hint">
+        Одна задача теперь может затрагивать два хоста (<code>vm.migrate</code>) — значит, задачи
+        становятся объектами с собственным состоянием и историей, а не записью в лог после факта.
+      </div>
+    </section>
+  </main>
+</div>
+
+<footer>
+  Макет уровня vCenter: инвентарь, агрегаты по кластеру, миграции, права, задачи по нескольким
+  хостам. Кнопки ничего не выполняют. Нижний уровень — существующий одноузловой интерфейс,
+  который в этой модели становится экраном отдельного хоста.
+</footer>
+
+<div id="toast" class="toast hidden"></div>
+
+<script>
+"use strict";
+
+const stabs = Array.from(document.querySelectorAll(".stab"));
+const pages = {
+  sum: document.getElementById("p-sum"),
+  hosts: document.getElementById("p-hosts"),
+  mig: document.getElementById("p-mig"),
+  perm: document.getElementById("p-perm"),
+  tasks: document.getElementById("p-tasks"),
+};
+
+function show(name) {
+  for (const tab of stabs) tab.classList.toggle("active", tab.dataset.s === name);
+  for (const key of Object.keys(pages)) pages[key].classList.toggle("hidden", key !== name);
+}
+stabs.forEach((tab) => tab.addEventListener("click", () => show(tab.dataset.s)));
+
+let toastTimer = null;
+function toast(message) {
+  const box = document.getElementById("toast");
+  box.textContent = message;
+  box.classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => box.classList.add("hidden"), 2600);
+}
+document.querySelectorAll("[data-demo]").forEach((button) => {
+  button.addEventListener("click", () => toast("Это макет: действие не выполняется"));
+});
+document.querySelectorAll(".tree li").forEach((item) => {
+  item.addEventListener("click", () => toast("Дерево инвентаря: в макете переходы отключены"));
+});
+
+const initial = location.hash.replace("#", "");
+if (pages[initial]) show(initial);
+</script>
+</body>
+</html>

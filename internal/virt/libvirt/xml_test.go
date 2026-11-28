@@ -1,0 +1,183 @@
+package libvirt
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+
+	"atom-virt/internal/virt"
+)
+
+func baseSpec() virt.Spec {
+	return virt.Spec{
+		Name:       "web-01",
+		MemoryMiB:  2048,
+		VCPUs:      2,
+		DiskPath:   "/var/lib/atom-virt/disks/web-01.qcow2",
+		DiskFormat: "qcow2",
+		Network:    "default",
+	}
+}
+
+func TestBuildDomainXMLBIOS(t *testing.T) {
+	xml := buildDomainXML(baseSpec())
+
+	if strings.Contains(xml, "firmware='efi'") {
+		t.Fatal("a default spec must use BIOS")
+	}
+	if strings.Contains(xml, "<smm") {
+		t.Fatal("BIOS machines must not enable SMM")
+	}
+	if strings.Contains(xml, "<tpm") {
+		t.Fatal("no TPM was asked for")
+	}
+	if !strings.Contains(xml, "machine='q35'") {
+		t.Fatal("q35 is required for the rest of the features")
+	}
+	if !strings.Contains(xml, "name='org.qemu.guest_agent.0'") {
+		t.Fatal("the guest agent channel is missing")
+	}
+}
+
+func TestBuildDomainXMLEFI(t *testing.T) {
+	spec := baseSpec()
+	spec.Firmware = virt.FirmwareEFI
+	xml := buildDomainXML(spec)
+
+	if !strings.Contains(xml, "firmware='efi'") {
+		t.Fatalf("EFI firmware was not requested:\n%s", xml)
+	}
+	if strings.Contains(xml, "secure-boot") {
+		t.Fatal("secure boot must not be enabled unless asked")
+	}
+	if strings.Contains(xml, "<smm") {
+		t.Fatal("SMM belongs to secure boot, not to plain EFI")
+	}
+}
+
+func TestBuildDomainXMLSecureBoot(t *testing.T) {
+	spec := baseSpec()
+	spec.Firmware = virt.FirmwareEFI
+	spec.SecureBoot = true
+	xml := buildDomainXML(spec)
+
+	for _, want := range []string{
+		"firmware='efi'",
+		"<feature enabled='yes' name='secure-boot'/>",
+		"<smm state='on'/>",
+	} {
+		if !strings.Contains(xml, want) {
+			t.Fatalf("missing %q in:\n%s", want, xml)
+		}
+	}
+}
+
+func TestSecureBootImpliesEFI(t *testing.T) {
+	spec := baseSpec()
+	spec.SecureBoot = true // no Firmware set
+	xml := buildDomainXML(spec)
+
+	if !strings.Contains(xml, "firmware='efi'") {
+		t.Fatalf("secure boot without EFI would be a lie:\n%s", xml)
+	}
+}
+
+func TestBuildDomainXMLTPM(t *testing.T) {
+	spec := baseSpec()
+	spec.TPM = true
+	xml := buildDomainXML(spec)
+
+	if !strings.Contains(xml, "<tpm model='tpm-crb'>") {
+		t.Fatalf("the TPM device is missing:\n%s", xml)
+	}
+	if !strings.Contains(xml, "<backend type='emulator' version='2.0'/>") {
+		t.Fatalf("the TPM backend is not an emulated 2.0 device:\n%s", xml)
+	}
+}
+
+func TestBuildDomainXMLPinning(t *testing.T) {
+	spec := baseSpec()
+	spec.VCPUs = 4
+	spec.PinCPUs = "2-5"
+	xml := buildDomainXML(spec)
+
+	if !strings.Contains(xml, "<vcpu placement='static' cpuset='2,3,4,5'>4</vcpu>") {
+		t.Fatalf("the vcpu set was not pinned:\n%s", xml)
+	}
+	for i, cpu := range []string{"2", "3", "4", "5"} {
+		want := fmt.Sprintf("<vcpupin vcpu='%d' cpuset='%s'/>", i, cpu)
+		if !strings.Contains(xml, want) {
+			t.Fatalf("missing %q in:\n%s", want, xml)
+		}
+	}
+}
+
+func TestBuildDomainXMLPinningWrapsAround(t *testing.T) {
+	spec := baseSpec()
+	spec.VCPUs = 5
+	spec.PinCPUs = "0-1"
+	xml := buildDomainXML(spec)
+
+	// 5 vCPUs over 2 CPUs: the assignment has to cycle.
+	for i, cpu := range []string{"0", "1", "0", "1", "0"} {
+		want := fmt.Sprintf("<vcpupin vcpu='%d' cpuset='%s'/>", i, cpu)
+		if !strings.Contains(xml, want) {
+			t.Fatalf("missing %q in:\n%s", want, xml)
+		}
+	}
+}
+
+func TestBuildDomainXMLNoPinningByDefault(t *testing.T) {
+	xml := buildDomainXML(baseSpec())
+	if strings.Contains(xml, "<cputune>") {
+		t.Fatal("without a pin set there must be no cputune")
+	}
+	if strings.Contains(xml, "cpuset=") {
+		t.Fatal("a default machine must be free to float across CPUs")
+	}
+}
+
+func TestBuildDomainXMLHugePagesAndNUMA(t *testing.T) {
+	spec := baseSpec()
+	spec.HugePages = true
+	spec.NUMANode = "1"
+	xml := buildDomainXML(spec)
+
+	if !strings.Contains(xml, "<memoryBacking>") || !strings.Contains(xml, "<hugepages/>") {
+		t.Fatalf("hugepages were not requested:\n%s", xml)
+	}
+	if !strings.Contains(xml, "<numatune>") || !strings.Contains(xml, "mode='strict' nodeset='1'") {
+		t.Fatalf("numa node was not pinned:\n%s", xml)
+	}
+}
+
+func TestBuildDomainXMLBootOrder(t *testing.T) {
+	spec := baseSpec()
+	spec.ISO = "/srv/iso/debian.iso"
+	xml := buildDomainXML(spec)
+
+	hd := strings.Index(xml, "<boot dev='hd'/>")
+	cd := strings.Index(xml, "<boot dev='cdrom'/>")
+	if hd < 0 || cd < 0 {
+		t.Fatalf("both boot devices must be present:\n%s", xml)
+	}
+	if hd > cd {
+		t.Fatal("the disk must be tried before the CD-ROM, so an installed guest boots normally")
+	}
+	if !strings.Contains(xml, "<bootmenu enable='yes'") {
+		t.Fatal("a boot menu is needed to override the order by hand")
+	}
+}
+
+func TestBuildDomainXMLEscapes(t *testing.T) {
+	spec := baseSpec()
+	spec.DiskPath = `/tmp/a'b"c<&>.qcow2`
+	xml := buildDomainXML(spec)
+
+	if strings.Contains(xml, `a'b"c`) {
+		t.Fatalf("the disk path was not escaped:\n%s", xml)
+	}
+	if !strings.Contains(xml, "&amp;") {
+		t.Fatalf("expected XML escaping in the disk path:\n%s", xml)
+	}
+}

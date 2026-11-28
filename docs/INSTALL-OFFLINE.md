@@ -1,0 +1,202 @@
+# Установка и офлайн-поставка
+
+Документ отвечает на три вопроса: как поставить atom-virt из GitHub, как собрать
+самодостаточный оффлайн-бандл и как привезти его на машину без сети (включая вариант с ISO).
+
+## Коротко
+
+| Что нужно | Откуда брать |
+|---|---|
+| Пакет `.deb` | GitHub Releases, собирается автоматически по тегу |
+| Исходники с зависимостями | `vendor/` в репозитории — сборка без сети |
+| Оффлайн-бандл | `make bundle` → `dist/atom-virt-<версия>.tar.gz` |
+| ISO | собирается из бандла + локального apt-репозитория, см. ниже |
+
+## 1. Из GitHub
+
+```sh
+git clone https://github.com/csdemons/atom-virt.git
+cd atom-virt
+
+sudo apt install build-essential pkg-config libvirt-dev qemu-utils \
+     qemu-system-x86 libvirt-daemon-system ovmf swtpm open-iscsi ldap-utils
+
+make test
+make build          # bin/atom-virt
+make deb            # dist/atom-virt_<версия>_amd64.deb
+```
+
+`make deb` требует [nfpm](https://nfpm.goreleaser.com):
+
+```sh
+go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+export PATH="$PATH:$(go env GOPATH)/bin"
+```
+
+По тегу `v1.0.0` GitHub Actions (`.github/workflows/release.yml`) сам соберёт `.deb` и бандл и
+приложит их к релизу — вручную ничего собирать не нужно.
+
+## 1a. Сборка в WSL2 (рекомендуется, если вы на Windows)
+
+`.deb` собирается только на Linux: backend на libvirt требует cgo и заголовков. WSL2 решает
+это полностью — там обычный Debian/Ubuntu с `dpkg-deb`.
+
+```powershell
+wsl --install -d Ubuntu-24.04    # если ещё не стоит
+wsl
+```
+
+```sh
+# ВАЖНО: работайте в ext4 (~), а не в /mnt/c
+git clone https://github.com/csdemons/atom-virt.git ~/atom-virt
+cd ~/atom-virt
+./scripts/dev-setup-wsl.sh       # apt: libvirt-dev, pkg-config, make; go install nfpm
+
+make test
+make build
+make deb VERSION=1.0.0
+make bundle VERSION=1.0.0
+```
+
+Готовые файлы лежат в `dist/`. Чтобы забрать их в Windows:
+
+```sh
+cp dist/*.deb dist/*.tar.gz /mnt/c/Users/<вы>/Downloads/
+```
+
+Три грабли, о которых стоит знать заранее:
+
+1. **Не собирайте в `/mnt/c` (OneDrive).** Это медленно (в разы), а права и символические
+   ссылки ведут себя иначе. Клонируйте в домашний каталог WSL; Windows-копию можно держать
+   отдельно.
+2. **CRLF.** Если репозиторий коммитили из Windows с `core.autocrlf=true`, скрипты приедут с
+   `\r` и упадут с `bad interpreter: /bin/sh^M`. В репозитории уже есть `.gitattributes` с
+   `eol=lf` для `*.sh`, `*.service` и Makefile — он это предотвращает. Разовая проверка:
+   `file scripts/*.sh | grep CRLF`.
+3. **`nfpm` не в PATH.** После `go install` бинарник лежит в `$(go env GOPATH)/bin`; добавьте
+   `export PATH="$PATH:$(go env GOPATH)/bin"` в `~/.bashrc`.
+
+Демон libvirt для сборки и тестов не нужен: тесты идут на fake-бэкенде и на рендерере XML.
+
+## 2. Офлайн-сборка из исходников
+
+Все Go-зависимости лежат в `vendor/` (сейчас это только `libvirt.org/go/libvirt`, ~2 МБ),
+поэтому сборка не требует сети:
+
+```sh
+GOFLAGS=-mod=vendor make build
+```
+
+Системные пакеты (`libvirt-dev` и компилятор) всё равно нужны — они не Go-зависимости. Их
+придётся положить в локальный репозиторий, см. раздел 4.
+
+## 3. Оффлайн-бандл
+
+На машине с сетью и тулчейном:
+
+```sh
+make bundle VERSION=1.0.0
+# dist/atom-virt-1.0.0.tar.gz
+```
+
+Внутри:
+
+```
+atom-virt-1.0.0/
+  atom-virt                     готовый бинарник (linux/amd64)
+  pkg/atom-virt_1.0.0_amd64.deb
+  atom-virt.service
+  src/                         исходники вместе с vendor/
+  docs/                        README, roadmap, тест-план, макеты
+  scripts/install-offline.sh
+  SHA256SUMS
+```
+
+На целевой машине (Astra Linux 1.8):
+
+```sh
+tar xzf atom-virt-1.0.0.tar.gz
+cd atom-virt-1.0.0
+sha256sum -c SHA256SUMS
+sudo ./scripts/install-offline.sh            # или --token <токен>
+```
+
+Скрипт сначала проверяет системные пакеты и, если чего-то нет, перечисляет их и
+останавливается — вместо полуустановленного пакета.
+
+## 4. Системные зависимости без сети
+
+Бинарник зависит не только от Go-модулей: ему нужны `libvirtd`, `qemu`, `ovmf`, `swtpm`,
+`open-iscsi`, `ldap-utils`. Три рабочих способа привезти их:
+
+1. **`apt-offline`** — на офлайн-машине создаётся запрос, на подключённой скачиваются ровно
+   нужные `.deb`, потом ставятся локально. Самый точный по составу.
+2. **`apt-get download`** — на машине с той же версией Astra:
+   `apt-get download $(apt-cache depends --recurse --no-recommends --no-suggests \
+     --no-conflicts --no-breaks --no-replaces --no-enhances atom-virt | grep '^\w' | sort -u)`
+3. **Локальное зеркало** (`apt-mirror`, `aptly`) — если ставить придётся не один раз.
+   Тяжелее, но дальше всё работает обычным `apt install`.
+
+## 5. ISO
+
+ISO сам по себе не нужен: это просто носитель. Если удобнее одним образом, соберите его из
+бандла и локального репозитория:
+
+```sh
+# 1. каталог с содержимым
+mkdir -p iso/atom-virt iso/repo
+cp -r dist/atom-virt-1.0.0/* iso/atom-virt/
+cp /var/repo/*.deb iso/repo/                       # системные пакеты из раздела 4
+(cd iso/repo && apt-ftparchive packages . > Packages && gzip -k Packages)
+
+# 2. образ
+xorriso -as mkisofs -o dist/atom-virt-1.0.0.iso -V ATOM_VIRT iso/
+```
+
+На целевой машине:
+
+```sh
+mount -o loop atom-virt-1.0.0.iso /mnt
+echo "deb [trusted=yes] file:///mnt/repo ./" > /etc/apt/sources.list.d/atom-virt-iso.list
+apt update && apt install ./mnt/atom-virt/pkg/*.deb
+umount /mnt
+```
+
+`[trusted=yes]` здесь потому, что локальный репозиторий не подписан. Для постоянной работы
+лучше подписать его (`aptly publish` умеет) и положить ключ.
+
+## 6. Как положить всё на GitHub
+
+```sh
+cd atom-virt
+git init
+git add .
+git commit -m "atom-virt: control plane for KVM"
+
+# создайте пустой репозиторий на github.com, затем:
+git remote add origin git@github.com:OWNER/atom-virt.git
+git branch -M main
+git push -u origin main
+
+# релиз: тег запускает сборку пакета и бандла
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+Что попадает в репозиторий: исходники, `vendor/` (обязательно — ради офлайн-сборки),
+`.github/workflows/`, `packaging/`, `scripts/`, `docs/`. Что не попадает: `bin/`, `dist/`,
+`data/` — они в `.gitignore`.
+
+Если репозиторий приватный, Release всё равно работает; для скачивания бандла понадобится
+токен или `gh release download`.
+
+## 7. Проверка после установки
+
+```sh
+systemctl status atom-virt
+curl -s http://127.0.0.1:8080/api/v1/health
+journalctl -u atom-virt | grep admin     # пароль первого администратора
+```
+
+Дальше — `http://<host>:8080`, вход, и первым делом `apt install qemu-guest-agent` внутри
+гостя, чтобы появились адреса и заморозка ФС.

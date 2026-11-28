@@ -182,7 +182,7 @@ func (b *Backend) Update(ctx context.Context, spec virt.Spec) (virt.Domain, erro
 
 	dom, err := conn.LookupDomainByName(spec.Name)
 	if err != nil {
-		if isNotFound(err) {
+		if errors.Is(err, lv.ERR_NO_DOMAIN) {
 			return virt.Domain{}, fmt.Errorf("%w: %s", virt.ErrNotFound, spec.Name)
 		}
 		return virt.Domain{}, fmt.Errorf("lookup %s: %w", spec.Name, err)

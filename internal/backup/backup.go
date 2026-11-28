@@ -33,16 +33,24 @@ const (
 
 // Meta is what travels with the disk.
 type Meta struct {
-	Name        string    `json:"name"`
-	Template    string    `json:"template,omitempty"`
-	Description string    `json:"description,omitempty"`
-	MemoryMiB   int       `json:"memory_mib"`
-	VCPUs       int       `json:"vcpus"`
-	Network     string    `json:"network,omitempty"`
-	DiskFormat  string    `json:"disk_format"`
-	SourceHost  string    `json:"source_host,omitempty"`
-	Actor       string    `json:"actor,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
+	Name        string `json:"name"`
+	Template    string `json:"template,omitempty"`
+	Description string `json:"description,omitempty"`
+	MemoryMiB   int    `json:"memory_mib"`
+	VCPUs       int    `json:"vcpus"`
+	Network     string `json:"network,omitempty"`
+	DiskFormat  string `json:"disk_format"`
+	// Firmware settings have to travel with the archive: restoring a UEFI
+	// machine as BIOS produces a disk that cannot boot.
+	Firmware   string    `json:"firmware,omitempty"`
+	SecureBoot bool      `json:"secure_boot,omitempty"`
+	TPM        bool      `json:"tpm,omitempty"`
+	PinCPUs    string    `json:"pin_cpus,omitempty"`
+	HugePages  bool      `json:"hugepages,omitempty"`
+	NUMANode   string    `json:"numa_node,omitempty"`
+	SourceHost string    `json:"source_host,omitempty"`
+	Actor      string    `json:"actor,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
 }
 
 // Archive describes a backup file on disk.
@@ -64,6 +72,9 @@ type Verification struct {
 	At      time.Time `json:"at"`
 	OK      bool      `json:"ok"`
 	Message string    `json:"message,omitempty"`
+	// GuestResponded separates "the hypervisor started it" from "an operating
+	// system is actually running": only the guest agent can prove the latter.
+	GuestResponded bool `json:"guest_responded"`
 }
 
 // Index maps an archive file name to its last verification.

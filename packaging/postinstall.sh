@@ -33,6 +33,9 @@ if [ -d /run/systemd/system ]; then
     if ! systemctl start atom-virt.service 2>/dev/null; then
         echo "не удалось запустить сервис: systemctl status atom-virt"
     fi
+    # The guard rolls back an unconfirmed host network change when the panel is
+    # down; it has to live outside the panel for that.
+    systemctl enable --now atom-virt-netguard.timer >/dev/null 2>&1 || true
 fi
 
 cat <<'EOF'

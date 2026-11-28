@@ -86,6 +86,14 @@ func (s *Server) handleNetworkPlan(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleNetworkApply(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg.Privileged {
+		// Saying this plainly beats a raw "Operation not permitted" from ip(8)
+		// after the operator has already picked a bridge and an address.
+		s.failf(w, http.StatusNotImplemented, "not_implemented",
+			"изменение сети хоста требует прав root: запустите сервис с CAP_NET_ADMIN "+
+				"или настройте мосты средствами ОС. Планирование доступно без прав.")
+		return
+	}
 	var req netcfg.Request
 	if err := decodeJSON(r, &req); err != nil {
 		s.fail(w, err)

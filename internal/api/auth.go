@@ -72,6 +72,11 @@ func capabilityFor(method string, seg []string) auth.Capability {
 	if seg[0] == "users" {
 		return auth.CapUsers
 	}
+	// The console is control, not sight. It is a GET, but a VNC session is
+	// keyboard and mouse on the guest, so it must not ride on read access.
+	if len(seg) >= 3 && seg[0] == "vms" && seg[2] == "console" {
+		return auth.CapConsole
+	}
 	if method == http.MethodGet || method == http.MethodHead {
 		return ""
 	}

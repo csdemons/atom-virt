@@ -196,7 +196,57 @@ git push origin v1.0.0
 Если репозиторий приватный, Release всё равно работает; для скачивания бандла понадобится
 токен или `gh release download`.
 
-## 7. Проверка после установки
+## 7. Публикация панели: TLS и обратный прокси
+
+Юнит слушает `127.0.0.1:8080`: пароль по открытому HTTP в сеть — плохая идея, поэтому
+наружу панель выставляется осознанно. Два способа.
+
+**A. nginx с сертификатом** (рекомендуется):
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name virt.example.ru;
+
+    ssl_certificate     /etc/ssl/certs/virt.example.ru.crt;
+    ssl_certificate_key /etc/ssl/private/virt.example.ru.key;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        # Консоль и метрики живут на websocket и SSE.
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_read_timeout 3600s;
+        proxy_buffering off;
+    }
+}
+```
+
+**B. TLS в самой панели:**
+
+```ini
+ExecStart=/usr/local/bin/atom-virt \
+    -listen 0.0.0.0:8443 \
+    -tls-cert /etc/atom-virt/tls.crt \
+    -tls-key  /etc/atom-virt/tls.key \
+    -data /var/lib/atom-virt -backend libvirt -libvirt-uri qemu:///system
+```
+
+Сертификат для стенда без домена:
+
+```sh
+openssl req -x509 -newkey rsa:2048 -days 825 -nodes \
+  -keyout /etc/atom-virt/tls.key -out /etc/atom-virt/tls.crt \
+  -subj "/CN=atom-virt.local" -addext "subjectAltName=IP:10.0.0.10"
+chmod 600 /etc/atom-virt/tls.key && chown atom-virt:atom-virt /etc/atom-virt/tls.*
+```
+
+Проверка, что наружу не смотрит лишнее: `ss -lntp | grep atom-virt` — на хосте должен быть
+только `127.0.0.1:8080` (или `:8443` при варианте B).
+
+## 8. Проверка после установки
 
 ```sh
 systemctl status atom-virt

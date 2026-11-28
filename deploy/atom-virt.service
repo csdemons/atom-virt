@@ -11,8 +11,13 @@ User=atom-virt
 Group=atom-virt
 SupplementaryGroups=libvirt
 EnvironmentFile=-/etc/atom-virt/atom-virt.env
+
+# Loopback only: the panel speaks plain HTTP and holds a password login, so it
+# is meant to be published through a reverse proxy with TLS. Two ways to expose
+# it: nginx in front (docs/INSTALL-OFFLINE.md), or serve TLS itself:
+#     -listen 0.0.0.0:8443 -tls-cert /etc/atom-virt/tls.crt -tls-key /etc/atom-virt/tls.key
 ExecStart=/usr/local/bin/atom-virt \
-    -listen 0.0.0.0:8080 \
+    -listen 127.0.0.1:8080 \
     -data /var/lib/atom-virt \
     -backend libvirt \
     -libvirt-uri qemu:///system

@@ -56,6 +56,87 @@ func newTestManager(t *testing.T, run Runner, window time.Duration) (*Manager, s
 	return New(run, dir, conf, window), conf
 }
 
+// TestPendingSurvivesRestart covers the failure that used to leave a host
+// unreachable: the confirmation window lived in memory, so a panel restart in
+// the middle of it stranded the new addressing with no way back.
+func TestPendingSurvivesRestart(t *testing.T) {
+	ctx := context.Background()
+	run := &fakeRunner{}
+	m, conf := newTestManager(t, run, time.Minute)
+	dir := filepath.Dir(conf)
+
+	tx, err := m.Apply(ctx, Request{Kind: KindBridge, Name: "br9", Ports: []string{"eno2"}})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "net-pending.json")); err != nil {
+		t.Fatalf("the pending change was not recorded: %v", err)
+	}
+
+	// A fresh manager over the same directory is what a restart looks like.
+	run2 := &fakeRunner{}
+	m2 := New(run2, dir, conf, time.Minute)
+	recovered, rolled, err := m2.RecoverPending(ctx, true)
+	if err != nil {
+		t.Fatalf("recover: %v", err)
+	}
+	if !rolled {
+		t.Fatal("an unconfirmed change must be rolled back on restart")
+	}
+	if recovered.ID != tx.ID || recovered.State != StateRolledBack {
+		t.Fatalf("unexpected transaction: %+v", recovered)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "net-pending.json")); !os.IsNotExist(err) {
+		t.Fatal("the pending file was left behind")
+	}
+	if !run2.called("link del br9") {
+		t.Fatalf("the bridge was not removed: %v", run2.log)
+	}
+}
+
+// TestConfirmedChangeLeavesNothingToRecover is the other half: a confirmed
+// change must never be rolled back later by the guard.
+func TestConfirmedChangeLeavesNothingToRecover(t *testing.T) {
+	ctx := context.Background()
+	run := &fakeRunner{}
+	m, conf := newTestManager(t, run, time.Minute)
+	dir := filepath.Dir(conf)
+
+	tx, err := m.Apply(ctx, Request{Kind: KindBridge, Name: "br10", Ports: []string{"eno2"}})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if _, err := m.Confirm(ctx, tx.ID); err != nil {
+		t.Fatalf("confirm: %v", err)
+	}
+
+	m2 := New(&fakeRunner{}, dir, conf, time.Minute)
+	if _, rolled, err := m2.RecoverPending(ctx, true); err != nil {
+		t.Fatalf("recover: %v", err)
+	} else if rolled {
+		t.Fatal("a confirmed change must not be rolled back")
+	}
+}
+
+// TestGuardWaitsForTheWindow keeps the guard from fighting an operator who is
+// still inside the confirmation window.
+func TestGuardWaitsForTheWindow(t *testing.T) {
+	ctx := context.Background()
+	m, conf := newTestManager(t, &fakeRunner{}, time.Minute)
+	dir := filepath.Dir(conf)
+
+	if _, err := m.Apply(ctx, Request{Kind: KindBridge, Name: "br11", Ports: []string{"eno2"}}); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+
+	m2 := New(&fakeRunner{}, dir, conf, time.Minute)
+	if _, rolled, err := m2.RecoverPending(ctx, false); err != nil {
+		t.Fatalf("recover: %v", err)
+	} else if rolled {
+		t.Fatal("the guard must not act before the deadline")
+	}
+}
+
 func TestInterfaces(t *testing.T) {
 	m, _ := newTestManager(t, &fakeRunner{}, time.Minute)
 	ifaces, err := m.Interfaces(context.Background())

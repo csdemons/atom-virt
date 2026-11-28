@@ -96,7 +96,9 @@ function renderVMs() {
           el("button", { class: "small ghost", text: "Перезагрузка", onclick: () => vmAction(vm.name, "reboot") })
         );
       }
-      actions.append(el("button", { class: "small ghost", text: "Консоль", onclick: () => openConsole(vm.name) }));
+      if (can("console")) {
+        actions.append(el("button", { class: "small ghost", text: "Консоль", onclick: () => openConsole(vm.name) }));
+      }
       actions.append(el("button", { class: "small ghost", text: "Снапшоты", onclick: () => openSnapshots(vm.name) }));
     } else {
       if (write) {
@@ -653,7 +655,9 @@ async function decideTx(action) {
 function can(cap) {
   if (!currentUser) return true; // authentication is disabled
   if (currentUser.role === "admin") return true;
-  if (currentUser.role === "operator") return cap === "vms" || cap === "templates";
+  if (currentUser.role === "operator") {
+    return cap === "vms" || cap === "templates" || cap === "console";
+  }
   return false;
 }
 

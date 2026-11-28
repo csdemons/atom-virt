@@ -32,6 +32,10 @@ type Config struct {
 	Token           string
 	ShutdownTimeout time.Duration
 	Version         string
+	// Privileged says whether the process can change host networking: it needs
+	// CAP_NET_ADMIN for `ip link add`, which the packaged unit deliberately
+	// does not grant. Planning stays available either way.
+	Privileged bool
 }
 
 // Deps are the collaborators a server needs. A struct keeps the constructor

@@ -21,6 +21,7 @@ import (
 	"atom-virt/internal/netcfg"
 	"atom-virt/internal/storage"
 	"atom-virt/internal/store"
+	"atom-virt/internal/virt"
 	"atom-virt/internal/virt/fake"
 	"atom-virt/web"
 )
@@ -29,6 +30,7 @@ type harness struct {
 	server *httptest.Server
 	dir    string
 	hub    *metrics.Hub
+	hv     *fake.Backend
 }
 
 // ipRunner answers the two read-only ip commands and accepts everything else,
@@ -151,14 +153,17 @@ func newHarnessOpts(t *testing.T, token string, directory *auth.LDAP) *harness {
 
 	netmgr := netcfg.New(&ipRunner{}, dir, filepath.Join(dir, "interfaces.atom-virt"), time.Minute)
 
+	hv := fake.New()
+
 	srv := api.New(api.Config{
 		NodeName:        "test-node",
 		DataDir:         dir,
 		Token:           token,
 		ShutdownTimeout: 2 * time.Second,
 		Version:         "test",
+		Privileged:      true,
 	}, api.Deps{
-		Hypervisor:     fake.New(),
+		Hypervisor:     hv,
 		Store:          st,
 		Hub:            hub,
 		Storage:        dsm,
@@ -171,7 +176,7 @@ func newHarnessOpts(t *testing.T, token string, directory *auth.LDAP) *harness {
 
 	ts := httptest.NewServer(srv)
 	t.Cleanup(ts.Close)
-	return &harness{server: ts, dir: dir, hub: hub}
+	return &harness{server: ts, dir: dir, hub: hub, hv: hv}
 }
 
 func (h *harness) do(t *testing.T, method, path string, body interface{}) (int, map[string]interface{}) {
@@ -1359,6 +1364,179 @@ func TestPerformanceTemplates(t *testing.T) {
 	}
 	if vm["pin_cpus"] != "2-5" || vm["hugepages"] != true || vm["numa_node"] != "0" {
 		t.Fatalf("performance settings did not reach the vm: %v", vm)
+	}
+}
+
+// TestRestoreNeverClobbers covers the two ways a restore could destroy data:
+// a domain that exists in libvirt but not in state.json, and a disk file that
+// exists with no domain at all.
+func TestRestoreNeverClobbers(t *testing.T) {
+	h := newHarness(t, "")
+	ctx := context.Background()
+	disks := filepath.Join(h.dir, "disks")
+
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "src-vm", "template": "debian-12",
+	}); code != http.StatusCreated {
+		t.Fatalf("create: want 201, got %d", code)
+	}
+	code, archive := h.do(t, http.MethodPost, "/api/v1/vms/src-vm/backup", nil)
+	if code != http.StatusCreated {
+		t.Fatalf("backup: want 201, got %d", code)
+	}
+	file, _ := archive["file"].(string)
+
+	// A domain defined outside the panel: metadata knows nothing about it.
+	orphanDisk := filepath.Join(disks, "orphan.qcow2")
+	if _, err := h.hv.Create(ctx, virt.Spec{
+		Name: "orphan", MemoryMiB: 512, VCPUs: 1,
+		DiskPath: orphanDisk, DiskFormat: "qcow2", Network: "default",
+	}); err != nil {
+		t.Fatalf("create orphan domain: %v", err)
+	}
+	// The fake backend writes its own content on create; put a marker there so
+	// an overwrite is visible.
+	if err := os.WriteFile(orphanDisk, []byte("ORIGINAL-DISK"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code, body := h.do(t, http.MethodPost, "/api/v1/backups/"+file+"/restore", map[string]interface{}{
+		"name": "orphan",
+	})
+	if code != http.StatusConflict {
+		t.Fatalf("restore over a libvirt domain: want 409, got %d (%v)", code, body)
+	}
+	if got, err := os.ReadFile(orphanDisk); err != nil || string(got) != "ORIGINAL-DISK" {
+		t.Fatalf("the orphan disk was touched: %q err=%v", got, err)
+	}
+
+	// A stray disk file with no domain and no metadata.
+	stray := filepath.Join(disks, "stray.qcow2")
+	if err := os.WriteFile(stray, []byte("STRAY-DISK"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, _ = h.do(t, http.MethodPost, "/api/v1/backups/"+file+"/restore", map[string]interface{}{
+		"name": "stray",
+	})
+	if code != http.StatusConflict {
+		t.Fatalf("restore over an existing file: want 409, got %d", code)
+	}
+	if got, err := os.ReadFile(stray); err != nil || string(got) != "STRAY-DISK" {
+		t.Fatalf("the stray disk was touched: %q err=%v", got, err)
+	}
+
+	// The happy path still works and leaves no temporary files behind.
+	code, restored := h.do(t, http.MethodPost, "/api/v1/backups/"+file+"/restore", map[string]interface{}{
+		"name": "restored-vm",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("restore: want 201, got %d (%v)", code, restored)
+	}
+	if _, err := os.Stat(filepath.Join(disks, "restored-vm.qcow2")); err != nil {
+		t.Fatalf("the restored disk is missing: %v", err)
+	}
+	entries, err := os.ReadDir(disks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".restore-") {
+			t.Fatalf("temporary file left behind: %s", e.Name())
+		}
+	}
+}
+
+// TestConsoleNeedsCapability pins the rule that looking is not driving: a
+// viewer can read the inventory but must not open the VNC console.
+func TestConsoleNeedsCapability(t *testing.T) {
+	h := newHarness(t, "")
+
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "cx-vm", "template": "debian-12",
+	}); code != http.StatusCreated {
+		t.Fatalf("create vm: want 201, got %d", code)
+	}
+
+	// The first account can be created while authentication is still off; after
+	// that everything needs a token.
+	if code, body := h.do(t, http.MethodPost, "/api/v1/users", map[string]interface{}{
+		"name": "root", "role": "admin", "password": "admin-pass123",
+	}); code != http.StatusCreated {
+		t.Fatalf("create admin: want 201, got %d (%v)", code, body)
+	}
+
+	login := func(name, password string) string {
+		code, body := h.do(t, http.MethodPost, "/api/v1/auth/login", map[string]interface{}{
+			"username": name, "password": password,
+		})
+		if code != http.StatusOK {
+			t.Fatalf("login %s: want 200, got %d (%v)", name, code, body)
+		}
+		token, _ := body["token"].(string)
+		return token
+	}
+
+	admin := login("root", "admin-pass123")
+	for _, u := range []map[string]interface{}{
+		{"name": "looker", "role": "viewer", "password": "viewer-pass1"},
+		{"name": "oper", "role": "operator", "password": "operator-pass1"},
+	} {
+		if code, body := h.doAs(t, admin, http.MethodPost, "/api/v1/users", u); code != http.StatusCreated {
+			t.Fatalf("create %v: want 201, got %d (%v)", u["name"], code, body)
+		}
+	}
+
+	viewer := login("looker", "viewer-pass1")
+	if code, _ := h.doAs(t, viewer, http.MethodGet, "/api/v1/vms", nil); code != http.StatusOK {
+		t.Fatalf("viewer must read the inventory: got %d", code)
+	}
+	if code, _ := h.doAs(t, viewer, http.MethodGet, "/api/v1/vms/cx-vm/console", nil); code != http.StatusForbidden {
+		t.Fatalf("viewer opening a console: want 403, got %d", code)
+	}
+	if code, _ := h.doAs(t, viewer, http.MethodGet, "/api/v1/vms/cx-vm/console/ws", nil); code != http.StatusForbidden {
+		t.Fatalf("viewer opening the console websocket: want 403, got %d", code)
+	}
+
+	operator := login("oper", "operator-pass1")
+	// The machine is shut off, so the handler answers with a conflict; what
+	// matters is that the operator got past the permission check.
+	if code, _ := h.doAs(t, operator, http.MethodGet, "/api/v1/vms/cx-vm/console", nil); code == http.StatusForbidden {
+		t.Fatalf("operator must be allowed to open a console")
+	}
+}
+
+// TestRestoreKeepsFirmware guards the case where a backup of a UEFI machine
+// came back as a BIOS machine: the disk then simply does not boot.
+func TestRestoreKeepsFirmware(t *testing.T) {
+	h := newHarness(t, "")
+	base := filepath.Join(h.dir, "base.qcow2")
+
+	if code, body := h.do(t, http.MethodPost, "/api/v1/templates", map[string]interface{}{
+		"name": "uefi-tpl", "base_image": base,
+		"firmware": "efi", "secure_boot": true, "tpm": true, "memory_mib": 1024,
+	}); code != http.StatusCreated {
+		t.Fatalf("template: want 201, got %d (%v)", code, body)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "uefi-src", "template": "uefi-tpl",
+	}); code != http.StatusCreated {
+		t.Fatalf("vm: want 201, got %d", code)
+	}
+
+	code, archive := h.do(t, http.MethodPost, "/api/v1/vms/uefi-src/backup", nil)
+	if code != http.StatusCreated {
+		t.Fatalf("backup: want 201, got %d", code)
+	}
+	file, _ := archive["file"].(string)
+
+	code, restored := h.do(t, http.MethodPost, "/api/v1/backups/"+file+"/restore", map[string]interface{}{
+		"name": "uefi-copy",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("restore: want 201, got %d (%v)", code, restored)
+	}
+	if restored["firmware"] != "efi" || restored["secure_boot"] != true || restored["tpm"] != true {
+		t.Fatalf("firmware settings were lost in the round trip: %v", restored)
 	}
 }
 

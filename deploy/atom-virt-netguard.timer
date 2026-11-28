@@ -1,0 +1,11 @@
+[Unit]
+Description=atom-virt - check for an unconfirmed host network change
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=30s
+AccuracySec=5s
+Unit=atom-virt-netguard.service
+
+[Install]
+WantedBy=timers.target

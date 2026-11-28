@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -165,6 +166,13 @@ func (s *Server) backupVM(ctx context.Context, name, actor string) (backup.Archi
 		VCPUs:       d.VCPUs,
 		Network:     network,
 		DiskFormat:  "qcow2",
+		Firmware:    d.Firmware,
+		SecureBoot:  d.SecureBoot,
+		TPM:         d.TPM,
+		PinCPUs:     d.PinCPUs,
+		HugePages:   d.HugePages,
+		NUMANode:    d.NUMANode,
+		SourceHost:  s.cfg.NodeName,
 		Actor:       actor,
 	}
 	return backup.Create(ctx, s.backupRun, qemuImgPath(), disk, s.backupDir(), meta, time.Now())
@@ -200,6 +208,23 @@ func (s *Server) handleDeleteBackup(w http.ResponseWriter, r *http.Request, file
 }
 
 // handleRestoreBackup extracts an archive into a datastore and defines the VM.
+// publishNoClobber moves src to dst without ever replacing an existing file.
+// A hard link is the cheap atomic way to do that; filesystems without links
+// (some NFS mounts) fall back to a checked rename.
+func publishNoClobber(src, dst string) error {
+	err := os.Link(src, dst)
+	if err == nil {
+		return os.Remove(src)
+	}
+	if errors.Is(err, os.ErrExist) {
+		return os.ErrExist
+	}
+	if _, statErr := os.Stat(dst); statErr == nil {
+		return os.ErrExist
+	}
+	return os.Rename(src, dst)
+}
+
 func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request, file string) {
 	if !backupFileRE.MatchString(file) {
 		s.failf(w, http.StatusBadRequest, "invalid", "недопустимое имя архива")
@@ -237,6 +262,16 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request, fil
 		s.fail(w, fmt.Errorf("%w: vm %s", virt.ErrAlreadyExists, name))
 		return
 	}
+	// state.json is not the authoritative list of machines: a domain can be
+	// defined in libvirt with no metadata (made by hand, or after the metadata
+	// file was lost). Restoring over it would overwrite a live disk.
+	if _, err := s.hv.Get(r.Context(), name); err == nil {
+		s.failf(w, http.StatusConflict, "invalid_state", "домен %s уже существует в libvirt", name)
+		return
+	} else if !errors.Is(err, virt.ErrNotFound) {
+		s.fail(w, err)
+		return
+	}
 
 	dsName := req.Datastore
 	if dsName == "" {
@@ -253,10 +288,42 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request, fil
 	}
 
 	target := filepath.Join(dsCfg.Path, name+".qcow2")
+	// A disk file may exist without a VM record. It is not ours to overwrite.
+	if _, err := os.Stat(target); err == nil {
+		s.failf(w, http.StatusConflict, "invalid_state", "файл %s уже существует", target)
+		return
+	} else if !errors.Is(err, os.ErrNotExist) {
+		s.fail(w, err)
+		return
+	}
+
 	task := s.startTask(r, "backup.restore", file)
-	meta, err := backup.Extract(r.Context(), filepath.Join(s.backupDir(), file), target)
+
+	// Unpack next to the target and publish it atomically: a restore that fails
+	// halfway must leave the datastore exactly as it was.
+	tmp, err := os.CreateTemp(dsCfg.Path, ".restore-*.partial")
 	if err != nil {
 		s.finishTask(task, err)
+		s.fail(w, err)
+		return
+	}
+	tmpName := tmp.Name()
+	_ = tmp.Close()
+	defer os.Remove(tmpName)
+
+	meta, err := backup.Extract(r.Context(), filepath.Join(s.backupDir(), file), tmpName)
+	if err != nil {
+		s.finishTask(task, err)
+		s.fail(w, err)
+		return
+	}
+
+	if err := publishNoClobber(tmpName, target); err != nil {
+		s.finishTask(task, err)
+		if errors.Is(err, os.ErrExist) {
+			s.failf(w, http.StatusConflict, "invalid_state", "файл %s уже существует", target)
+			return
+		}
 		s.fail(w, err)
 		return
 	}
@@ -276,9 +343,17 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request, fil
 		DiskPath:   target,
 		DiskFormat: "qcow2",
 		Network:    network,
+		Firmware:   meta.Firmware,
+		SecureBoot: meta.SecureBoot,
+		TPM:        meta.TPM,
+		PinCPUs:    meta.PinCPUs,
+		HugePages:  meta.HugePages,
+		NUMANode:   meta.NUMANode,
 	})
 	if err != nil {
-		_ = backup.Delete(target)
+		// target was created by us on the line above, so removing it is safe and
+		// puts the host back exactly where it started.
+		_ = os.Remove(target)
 		s.finishTask(task, err)
 		s.fail(w, err)
 		return
@@ -293,6 +368,12 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request, fil
 		Datastore:   dsName,
 		DiskPath:    target,
 		DiskFormat:  "qcow2",
+		Firmware:    meta.Firmware,
+		SecureBoot:  meta.SecureBoot,
+		TPM:         meta.TPM,
+		PinCPUs:     meta.PinCPUs,
+		HugePages:   meta.HugePages,
+		NUMANode:    meta.NUMANode,
 		CreatedAt:   time.Now().UTC(),
 	}
 	if err := s.st.PutVM(record); err != nil {

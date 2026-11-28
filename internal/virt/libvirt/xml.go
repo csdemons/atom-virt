@@ -111,6 +111,8 @@ func buildDomainXML(spec virt.Spec) string {
 		network = "default"
 	}
 	switch {
+	case spec.NoNetwork:
+		// No interface element at all: the machine has no way onto any network.
 	case network != "":
 		b.WriteString("    <interface type='network'>\n")
 		fmt.Fprintf(&b, "      <source network='%s'/>\n", esc(network))

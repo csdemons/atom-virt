@@ -151,6 +151,20 @@ func TestBuildDomainXMLHugePagesAndNUMA(t *testing.T) {
 	}
 }
 
+func TestBuildDomainXMLNoNetwork(t *testing.T) {
+	spec := baseSpec()
+	spec.Network = "production"
+	spec.NoNetwork = true
+	xml := buildDomainXML(spec)
+
+	if strings.Contains(xml, "<interface") {
+		t.Fatalf("a verification machine must have no interface:\n%s", xml)
+	}
+	if strings.Contains(xml, "production") {
+		t.Fatalf("the production network leaked into the verification domain:\n%s", xml)
+	}
+}
+
 func TestBuildDomainXMLBootOrder(t *testing.T) {
 	spec := baseSpec()
 	spec.ISO = "/srv/iso/debian.iso"

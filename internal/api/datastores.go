@@ -99,6 +99,14 @@ func (s *Server) handleCreateDatastore(w http.ResponseWriter, r *http.Request) {
 	if req.Kind == "" {
 		req.Kind = storage.KindISCSI
 	}
+	// Attaching an iSCSI LUN runs iscsiadm and mounts a filesystem: root-only.
+	// A directory datastore is just a path and needs no privileges.
+	if req.Kind == storage.KindISCSI && !s.cfg.Privileged {
+		s.failf(w, http.StatusNotImplemented, "not_implemented",
+			"подключение iSCSI требует прав root: подключите LUN средствами ОС "+
+				"и укажите каталог как datastore типа dir")
+		return
+	}
 	if req.Kind == storage.KindISCSI && req.Path == "" {
 		req.Path = storage.DefaultMountPoint(s.cfg.DataDir, req.Name)
 	}

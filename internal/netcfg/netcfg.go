@@ -54,7 +54,7 @@ type Request struct {
 
 	// previousAddresses is filled while planning and carried through the
 	// transaction so a rollback can put the old addressing back.
-	previousAddresses []string
+	PreviousAddresses []string `json:"previous_addresses,omitempty"`
 }
 
 // Command is one step of a plan, kept as argv so nothing goes through a shell.
@@ -101,8 +101,8 @@ type Transaction struct {
 	Error       string    `json:"error,omitempty"`
 
 	// Captured before the change so a rollback can put the gateway back.
-	oldGateway    string
-	oldGatewayDev string
+	OldGateway    string `json:"old_gateway,omitempty"`
+	OldGatewayDev string `json:"old_gateway_dev,omitempty"`
 }
 
 // Runner executes a command on the host.
@@ -217,7 +217,7 @@ func (m *Manager) Apply(ctx context.Context, req Request) (Transaction, error) {
 		Request: plan.Request,
 		State:   StatePending,
 	}
-	tx.oldGateway, tx.oldGatewayDev = m.defaultRoute(ctx)
+	tx.OldGateway, tx.OldGatewayDev = m.defaultRoute(ctx)
 
 	// Run forward. If a step fails, undo what already ran: the host must not be
 	// left half-configured even before the window starts.
@@ -231,6 +231,14 @@ func (m *Manager) Apply(ctx context.Context, req Request) (Transaction, error) {
 	}
 
 	tx.Deadline = m.now().Add(m.window)
+
+	// The pending change is written to disk before the operator is told about
+	// it. A panel that dies inside the confirmation window must not leave the
+	// host half-configured with no record of how to get back.
+	if err := m.persistPending(tx); err != nil {
+		m.undoAll(ctx, tx, ifaces)
+		return Transaction{}, fmt.Errorf("record pending change: %w", err)
+	}
 
 	m.mu.Lock()
 	m.pending = &tx
@@ -262,6 +270,7 @@ func (m *Manager) Confirm(ctx context.Context, id string) (Transaction, error) {
 	}
 	tx.State = StateConfirmed
 	m.pending = nil
+	m.clearPending()
 	return tx, nil
 }
 
@@ -282,7 +291,64 @@ func (m *Manager) Rollback(ctx context.Context, id string) (Transaction, error) 
 	}
 	m.undoAll(ctx, tx, ifaces)
 	tx.State = StateRolledBack
+	m.clearPending()
 	return tx, nil
+}
+
+// pendingPath is where an unconfirmed transaction is kept. It lives next to the
+// object list so one directory holds all host-network state.
+func (m *Manager) pendingPath() string {
+	return filepath.Join(m.dir, "net-pending.json")
+}
+
+func (m *Manager) persistPending(tx Transaction) error {
+	if err := os.MkdirAll(m.dir, 0o755); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(tx, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(m.pendingPath(), raw, 0o600)
+}
+
+func (m *Manager) clearPending() {
+	_ = os.Remove(m.pendingPath())
+}
+
+// RecoverPending rolls back a change that nobody confirmed. It exists because
+// the confirmation window used to live only in memory: a restart during the
+// window left the host with the new addressing and no way back.
+//
+// With force the change is undone immediately, which is what a restart does:
+// the operator lost the confirmation screen, so the safe default is the
+// previous state. Without force (the guard timer) it only acts after the
+// deadline, so it never fights a window that is still open.
+func (m *Manager) RecoverPending(ctx context.Context, force bool) (Transaction, bool, error) {
+	raw, err := os.ReadFile(m.pendingPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return Transaction{}, false, nil
+	}
+	if err != nil {
+		return Transaction{}, false, err
+	}
+
+	var tx Transaction
+	if err := json.Unmarshal(raw, &tx); err != nil {
+		return Transaction{}, false, fmt.Errorf("read pending change: %w", err)
+	}
+	if !force && time.Now().Before(tx.Deadline) {
+		return tx, false, nil
+	}
+
+	ifaces, ifErr := m.Interfaces(ctx)
+	if ifErr != nil {
+		ifaces = nil
+	}
+	m.undoAll(ctx, tx, ifaces)
+	m.clearPending()
+	tx.State = StateRolledBack
+	return tx, true, nil
 }
 
 // scheduleExpiry rolls the change back when the window closes.
@@ -312,8 +378,8 @@ func (m *Manager) undoAll(ctx context.Context, tx Transaction, before []Interfac
 		m.restoreAddress(ctx, req)
 		if req.Gateway != "" {
 			m.run.Run(ctx, "ip", "route", "del", "default")
-			if tx.oldGateway != "" {
-				m.run.Run(ctx, "ip", "route", "replace", "default", "via", tx.oldGateway, "dev", tx.oldGatewayDev)
+			if tx.OldGateway != "" {
+				m.run.Run(ctx, "ip", "route", "replace", "default", "via", tx.OldGateway, "dev", tx.OldGatewayDev)
 			}
 		}
 	}
@@ -331,7 +397,7 @@ func (m *Manager) restoreAddress(ctx context.Context, req Request) {
 	}
 	// Snapshot addresses are re-asserted from the interfaces list captured by
 	// the caller, which is passed through the transaction when needed.
-	for _, cidr := range req.previousAddresses {
+	for _, cidr := range req.PreviousAddresses {
 		m.run.Run(ctx, "ip", "addr", "add", cidr, "dev", req.Interface)
 	}
 }
@@ -390,9 +456,9 @@ func buildPlan(req Request, ifaces []Interface) (Plan, error) {
 	case KindAddress:
 		cur := findInterface(ifaces, req.Interface)
 		if cur != nil {
-			req.previousAddresses = append([]string(nil), cur.Addresses...)
+			req.PreviousAddresses = append([]string(nil), cur.Addresses...)
 		}
-		for _, cidr := range req.previousAddresses {
+		for _, cidr := range req.PreviousAddresses {
 			if cidr == req.Address {
 				continue
 			}

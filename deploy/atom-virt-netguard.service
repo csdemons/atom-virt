@@ -1,0 +1,13 @@
+[Unit]
+Description=atom-virt - rollback guard for host network changes
+Documentation=file:/usr/local/share/doc/atom-virt/README.md
+After=atom-virt.service
+
+# Runs as root on purpose: `ip link del` and restoring an address need
+# CAP_NET_ADMIN. It does exactly one thing - it undoes a change whose
+# confirmation window closed while the panel was down - so the privilege is
+# narrow and the input is a file the panel wrote.
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/bin/atom-virt -net-recover -data /var/lib/atom-virt -net-config /etc/network/interfaces.d/atom-virt

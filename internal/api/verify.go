@@ -62,10 +62,10 @@ func (s *Server) verifyArchive(ctx context.Context, file string) (backup.Verific
 		VCPUs:      1,
 		DiskPath:   disk,
 		DiskFormat: "qcow2",
-		Network:    meta.Network,
-	}
-	if spec.Network == "" {
-		spec.Network = "default"
+		// No interface at all: an old or untrusted copy must not appear on the
+		// production network, where it could collide or spread something.
+		NoNetwork: true,
+		Firmware:  meta.Firmware,
 	}
 
 	d, err := s.hv.DefineExisting(ctx, spec)
@@ -105,8 +105,33 @@ func (s *Server) verifyArchive(ctx context.Context, file string) (backup.Verific
 		return result, nil
 	}
 
+	// A running domain is not a booted operating system. If the guest runs the
+	// agent, wait for its answer; without one we can only claim that the
+	// hypervisor started the machine.
+	responded := false
+	if ag, ok := s.hv.(virt.Agenter); ok && s.verifyBootWait > 0 {
+		deadline := time.Now().Add(s.verifyBootWait)
+		for time.Now().Before(deadline) {
+			if _, err := ag.AgentInfo(ctx, name); err == nil {
+				responded = true
+				break
+			}
+			select {
+			case <-ctx.Done():
+				deadline = time.Time{}
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+	}
+
 	result.OK = true
-	result.Message = "восстановлена и запущена"
+	result.GuestResponded = responded
+	if responded {
+		result.Message = "восстановлена, гость ответил по агенту"
+	} else {
+		result.Message = "восстановлена и запущена; ответа гостевой ОС нет " +
+			"(qemu-guest-agent не установлен или не успел за " + s.verifyBootWait.String() + ")"
+	}
 	return result, nil
 }
 
@@ -149,10 +174,11 @@ func (s *Server) handleVerifyBackup(w http.ResponseWriter, r *http.Request, file
 		s.finishTask(task, nil)
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"file":    file,
-		"ok":      result.OK,
-		"message": result.Message,
-		"at":      result.At,
+		"file":            file,
+		"ok":              result.OK,
+		"message":         result.Message,
+		"at":              result.At,
+		"guest_responded": result.GuestResponded,
 	})
 }
 

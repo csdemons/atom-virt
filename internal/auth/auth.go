@@ -50,6 +50,9 @@ const (
 	CapDatastores Capability = "datastores:write"
 	CapHostNet    Capability = "hostnet:write"
 	CapUsers      Capability = "users:admin"
+	// CapConsole is separate from read access on purpose: the VNC console is
+	// keyboard and mouse control of the guest, not a view of it.
+	CapConsole Capability = "console:use"
 )
 
 // Allows reports whether the role may use the capability.
@@ -60,7 +63,11 @@ func (r Role) Allows(c Capability) bool {
 	case RoleOperator:
 		// Operators run machines and templates, but do not reshape the host:
 		// networks, datastores and host networking stay with administrators.
-		return c == CapVMs || c == CapTemplates
+		return c == CapVMs || c == CapTemplates || c == CapConsole
+	case RoleViewer:
+		// A viewer may look at the inventory and the metrics, nothing more. No
+		// console: a VNC session is not a read-only view.
+		return false
 	}
 	return false
 }

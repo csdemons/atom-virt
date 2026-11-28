@@ -44,6 +44,9 @@ func main() {
 		netWindow  = flag.Duration("net-window", 2*time.Minute, "how long a host network change waits for confirmation before rolling back")
 		netConf    = flag.String("net-config", "/etc/network/interfaces.d/atom-virt", "ifupdown fragment generated for confirmed host networks")
 		backupDir  = flag.String("backup-dir", "", "where VM archives are written; empty means <data>/backups, point it at an NFS mount to keep them elsewhere")
+		tlsCert    = flag.String("tls-cert", "", "TLS certificate; with -tls-key the panel is served over HTTPS")
+		tlsKey     = flag.String("tls-key", "", "TLS private key for -tls-cert")
+		netRecover = flag.Bool("net-recover", false, "roll back an unconfirmed host network change and exit")
 
 		ldapURL     = flag.String("ldap-url", "", "LDAP/ALD URL, e.g. ldaps://dc1.example.ru:636; empty disables directory login")
 		ldapBase    = flag.String("ldap-base", "", "base DN for the user search, e.g. dc=example,dc=ru")
@@ -101,6 +104,28 @@ func main() {
 
 	netmgr := netcfg.New(netcfg.ExecRunner{}, *dataDir, *netConf, *netWindow)
 
+	// -net-recover is what the root guard timer runs: it undoes a change whose
+	// confirmation window closed while the panel was down.
+	if *netRecover {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		tx, rolled, err := netmgr.RecoverPending(ctx, false)
+		if err != nil {
+			log.Fatalf("network recovery: %v", err)
+		}
+		if rolled {
+			log.Printf("сети: откатано неподтверждённое изменение %s", tx.ID)
+		}
+		return
+	}
+	// On a normal start any pending change is undone at once: the operator lost
+	// the confirmation screen, so the previous state is the safe default.
+	if tx, rolled, err := netmgr.RecoverPending(context.Background(), true); err != nil {
+		log.Printf("сети: восстановление после перезапуска: %v", err)
+	} else if rolled {
+		log.Printf("сети: откатано изменение %s, не подтверждённое до перезапуска", tx.ID)
+	}
+
 	// Directory login is optional and additive: local accounts keep working,
 	// and a local account always wins over a directory user with the same name.
 	var directory *auth.LDAP
@@ -125,6 +150,10 @@ func main() {
 		Token:           *token,
 		ShutdownTimeout: *shutdownTO,
 		Version:         version,
+		// Host network changes need CAP_NET_ADMIN; the packaged unit runs as an
+		// ordinary user on purpose, so the panel reports the limitation instead
+		// of failing with a raw ip(8) error.
+		Privileged: os.Geteuid() == 0,
 	}, api.Deps{
 		Hypervisor: hv,
 		Store:      st,
@@ -168,11 +197,29 @@ func main() {
 		_ = httpSrv.Shutdown(ctx)
 	}()
 
-	log.Printf("listening on http://%s (backend %s, data %s)", *listenAddr, hv.Name(), *dataDir)
-	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatalf("http server: %v", err)
+	useTLS := *tlsCert != "" || *tlsKey != ""
+	if useTLS && (*tlsCert == "" || *tlsKey == "") {
+		log.Fatalf("нужны оба флага: -tls-cert и -tls-key")
+	}
+
+	log.Printf("listening on %s://%s (backend %s, data %s)", scheme(useTLS), *listenAddr, hv.Name(), *dataDir)
+	var serveErr error
+	if useTLS {
+		serveErr = httpSrv.ListenAndServeTLS(*tlsCert, *tlsKey)
+	} else {
+		serveErr = httpSrv.ListenAndServe()
+	}
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		log.Fatalf("http server: %v", serveErr)
 	}
 	log.Printf("stopped")
+}
+
+func scheme(tls bool) string {
+	if tls {
+		return "https"
+	}
+	return "http"
 }
 
 // attachDatastores reconnects iSCSI datastores after a restart. It runs in the

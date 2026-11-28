@@ -220,6 +220,10 @@ type Spec struct {
 	PinCPUs   string
 	HugePages bool
 	NUMANode  string
+	// NoNetwork defines the machine with no network interface at all. It exists
+	// for the restore test: an old or untrusted copy must not appear on the
+	// production network.
+	NoNetwork bool
 }
 
 // NamePattern is the set of names atom-virt accepts. Names end up in file

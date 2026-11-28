@@ -177,11 +177,7 @@ func (b *Backend) SetAutostart(ctx context.Context, name string, on bool) error 
 	}
 	defer dom.Free()
 
-	flag := int32(0)
-	if on {
-		flag = 1
-	}
-	if err := dom.SetAutostart(flag); err != nil {
+	if err := dom.SetAutostart(on); err != nil {
 		return fmt.Errorf("set autostart %s: %w", name, err)
 	}
 	return nil

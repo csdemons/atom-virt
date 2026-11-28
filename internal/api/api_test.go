@@ -64,6 +64,11 @@ func (copyRunner) Run(ctx context.Context, name string, args ...string) ([]byte,
 	if args[0] == "check" {
 		return nil, nil
 	}
+	// qemu-img create -f qcow2 <path> <size>: creating a data disk.
+	if args[0] == "create" && len(args) >= 2 {
+		path := args[len(args)-2]
+		return nil, os.WriteFile(path, []byte("fake-disk\n"), 0o644)
+	}
 	if len(args) < 2 {
 		return nil, errTestRunner
 	}
@@ -1572,6 +1577,95 @@ func TestAlertsEndpoint(t *testing.T) {
 	}
 	if _, ok := body["alerts"]; !ok {
 		t.Fatalf("the response has no alerts list: %v", body)
+	}
+}
+
+// TestUpdateVMConfig covers the daily operation an ESXi analog cannot live
+// without: change CPU and memory, add a data disk and a second network card,
+// attach and detach an ISO - all on a stopped machine.
+func TestUpdateVMConfig(t *testing.T) {
+	h := newHarness(t, "")
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "cfg-vm", "template": "debian-12",
+	}); code != http.StatusCreated {
+		t.Fatalf("create vm: want 201, got %d", code)
+	}
+
+	code, vm := h.do(t, http.MethodPut, "/api/v1/vms/cfg-vm", map[string]interface{}{
+		"memory_mib": 2048, "vcpus": 4,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("update: want 200, got %d (%v)", code, vm)
+	}
+	if vm["memory_mib"] != float64(2048) || vm["vcpus"] != float64(4) {
+		t.Fatalf("cpu/memory were not applied: %v", vm)
+	}
+
+	// A data disk with a generated name plus a second NIC.
+	code, vm = h.do(t, http.MethodPut, "/api/v1/vms/cfg-vm", map[string]interface{}{
+		"memory_mib":       2048,
+		"vcpus":            4,
+		"extra_disks":      []map[string]interface{}{{"size_gib": 5}},
+		"extra_interfaces": []map[string]interface{}{{"network": "default"}},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("add devices: want 200, got %d (%v)", code, vm)
+	}
+	if disks, _ := vm["disks"].([]interface{}); len(disks) != 2 {
+		t.Fatalf("expected two disks, got %v", vm["disks"])
+	}
+	if nics, _ := vm["interfaces"].([]interface{}); len(nics) != 2 {
+		t.Fatalf("expected two interfaces, got %v", vm["interfaces"])
+	}
+
+	// Changing only memory must not detach the disk and the card added above:
+	// an absent list means "keep what is there", not "remove everything".
+	code, vm = h.do(t, http.MethodPut, "/api/v1/vms/cfg-vm", map[string]interface{}{
+		"memory_mib": 3072,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("memory-only update: want 200, got %d (%v)", code, vm)
+	}
+	if disks, _ := vm["disks"].([]interface{}); len(disks) != 2 {
+		t.Fatalf("the data disk was dropped by a memory change: %v", vm["disks"])
+	}
+	if nics, _ := vm["interfaces"].([]interface{}); len(nics) != 2 {
+		t.Fatalf("the extra card was dropped by a memory change: %v", vm["interfaces"])
+	}
+
+	// A missing ISO is refused instead of silently attached.
+	if code, _ := h.do(t, http.MethodPut, "/api/v1/vms/cfg-vm", map[string]interface{}{
+		"iso": "/nonexistent/install.iso",
+	}); code != http.StatusBadRequest {
+		t.Fatalf("missing iso: want 400, got %d", code)
+	}
+
+	// A real ISO attaches and can be detached again.
+	iso := filepath.Join(h.dir, "install.iso")
+	if err := os.WriteFile(iso, []byte("iso"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, vm = h.do(t, http.MethodPut, "/api/v1/vms/cfg-vm", map[string]interface{}{"iso": iso})
+	if code != http.StatusOK || vm["iso"] != iso {
+		t.Fatalf("iso attach: want 200 with iso set, got %d (%v)", code, vm)
+	}
+	code, vm = h.do(t, http.MethodPut, "/api/v1/vms/cfg-vm", map[string]interface{}{"iso": ""})
+	if code != http.StatusOK {
+		t.Fatalf("iso detach: got %d (%v)", code, vm)
+	}
+	// The field is omitted when empty, so absence is the detached state.
+	if got, ok := vm["iso"]; ok && got != "" {
+		t.Fatalf("iso was not detached: %v", got)
+	}
+
+	// Hardware of a running machine is not changed behind its back.
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/cfg-vm/start", nil); code != http.StatusOK {
+		t.Fatalf("start: want 200, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPut, "/api/v1/vms/cfg-vm", map[string]interface{}{
+		"vcpus": 8,
+	}); code != http.StatusConflict {
+		t.Fatalf("update while running: want 409, got %d", code)
 	}
 }
 

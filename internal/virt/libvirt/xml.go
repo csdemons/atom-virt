@@ -99,6 +99,22 @@ func buildDomainXML(spec virt.Spec) string {
 	fmt.Fprintf(&b, "      <source file='%s'/>\n", esc(spec.DiskPath))
 	b.WriteString("      <target dev='vda' bus='virtio'/>\n    </disk>\n")
 
+	// Data disks follow the boot disk: vdb, vdc, ... in the order given.
+	for i, disk := range spec.ExtraDisks {
+		target := disk.Target
+		if target == "" {
+			target = fmt.Sprintf("vd%s", string(rune('b'+i)))
+		}
+		format := disk.Format
+		if format == "" {
+			format = "qcow2"
+		}
+		fmt.Fprintf(&b, "    <disk type='file' device='disk'>\n")
+		fmt.Fprintf(&b, "      <driver name='qemu' type='%s' cache='none' io='native' discard='unmap'/>\n", esc(format))
+		fmt.Fprintf(&b, "      <source file='%s'/>\n", esc(disk.Path))
+		fmt.Fprintf(&b, "      <target dev='%s' bus='virtio'/>\n    </disk>\n", esc(target))
+	}
+
 	if spec.ISO != "" {
 		b.WriteString("    <disk type='file' device='cdrom'>\n")
 		b.WriteString("      <driver name='qemu' type='raw'/>\n")
@@ -127,6 +143,25 @@ func buildDomainXML(spec virt.Spec) string {
 		b.WriteString("      <model type='virtio'/>\n")
 		if spec.MAC != "" {
 			fmt.Fprintf(&b, "      <mac address='%s'/>\n", esc(spec.MAC))
+		}
+		b.WriteString("    </interface>\n")
+	}
+
+	// Additional network cards, in the order given.
+	for _, nic := range spec.ExtraInterfaces {
+		kind := "network"
+		if nic.Network == "" {
+			kind = "bridge"
+		}
+		fmt.Fprintf(&b, "    <interface type='%s'>\n", kind)
+		if kind == "network" {
+			fmt.Fprintf(&b, "      <source network='%s'/>\n", esc(nic.Network))
+		} else {
+			fmt.Fprintf(&b, "      <source bridge='%s'/>\n", esc(nic.Bridge))
+		}
+		b.WriteString("      <model type='virtio'/>\n")
+		if nic.MAC != "" {
+			fmt.Fprintf(&b, "      <mac address='%s'/>\n", esc(nic.MAC))
 		}
 		b.WriteString("    </interface>\n")
 	}

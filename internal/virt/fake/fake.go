@@ -133,6 +133,66 @@ func (b *Backend) Create(ctx context.Context, spec virt.Spec) (virt.Domain, erro
 }
 
 // DefineExisting implements virt.Backend.
+// Update redefines a shut-off machine. The fake keeps the same fields the real
+// XML renderer would, so the API behaves identically on both backends.
+func (b *Backend) Update(ctx context.Context, spec virt.Spec) (virt.Domain, error) {
+	if !virt.NamePattern.MatchString(spec.Name) {
+		return virt.Domain{}, fmt.Errorf("%w: name must match %s", virt.ErrInvalid, virt.NamePattern)
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	cur, ok := b.domains[spec.Name]
+	if !ok {
+		return virt.Domain{}, fmt.Errorf("%w: %s", virt.ErrNotFound, spec.Name)
+	}
+	if cur.State != virt.StateShutoff {
+		return virt.Domain{}, fmt.Errorf("%w: machine must be shut off", virt.ErrInvalidState)
+	}
+
+	disks := []virt.Disk{{Target: "vda", Path: spec.DiskPath, Format: spec.DiskFormat}}
+	disks = append(disks, spec.ExtraDisks...)
+
+	ifaces := []virt.Interface{{
+		MAC:     firstNonEmpty(spec.MAC, primaryMAC(cur)),
+		Network: spec.Network,
+		Bridge:  spec.Bridge,
+		Model:   "virtio",
+	}}
+	ifaces = append(ifaces, spec.ExtraInterfaces...)
+
+	cur.MemoryMiB = spec.MemoryMiB
+	cur.VCPUs = spec.VCPUs
+	cur.Disks = disks
+	cur.Interfaces = ifaces
+	cur.ISO = spec.ISO
+	cur.Firmware = spec.Firmware
+	cur.SecureBoot = spec.SecureBoot
+	cur.TPM = spec.TPM
+	cur.PinCPUs = spec.PinCPUs
+	cur.HugePages = spec.HugePages
+	cur.NUMANode = spec.NUMANode
+
+	return *cur, nil
+}
+
+func primaryMAC(d *virt.Domain) string {
+	if len(d.Interfaces) > 0 {
+		return d.Interfaces[0].MAC
+	}
+	return ""
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 func (b *Backend) DefineExisting(ctx context.Context, spec virt.Spec) (virt.Domain, error) {
 	if !virt.NamePattern.MatchString(spec.Name) {
 		return virt.Domain{}, fmt.Errorf("%w: name must match %s", virt.ErrInvalid, virt.NamePattern)

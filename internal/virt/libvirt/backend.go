@@ -166,6 +166,48 @@ func (b *Backend) Create(ctx context.Context, spec virt.Spec) (virt.Domain, erro
 }
 
 // DefineExisting implements virt.Backend.
+// Update redefines a shut-off machine from its full spec.
+func (b *Backend) Update(ctx context.Context, spec virt.Spec) (virt.Domain, error) {
+	if !virt.NamePattern.MatchString(spec.Name) {
+		return virt.Domain{}, fmt.Errorf("%w: name must match %s", virt.ErrInvalid, virt.NamePattern)
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	conn, err := b.connect()
+	if err != nil {
+		return virt.Domain{}, err
+	}
+
+	dom, err := conn.LookupDomainByName(spec.Name)
+	if err != nil {
+		if isNotFound(err) {
+			return virt.Domain{}, fmt.Errorf("%w: %s", virt.ErrNotFound, spec.Name)
+		}
+		return virt.Domain{}, fmt.Errorf("lookup %s: %w", spec.Name, err)
+	}
+	defer dom.Free()
+
+	st, _, err := dom.GetState()
+	if err != nil {
+		return virt.Domain{}, fmt.Errorf("state %s: %w", spec.Name, err)
+	}
+	if st != lv.DOMAIN_SHUTOFF {
+		return virt.Domain{}, fmt.Errorf("%w: machine must be shut off", virt.ErrInvalidState)
+	}
+
+	// Redefining with the whole XML is deliberate: attach/detach of single
+	// devices cannot express "this disk list, in this order", and the renderer
+	// already knows how to build it.
+	defined, err := conn.DomainDefineXML(buildDomainXML(spec))
+	if err != nil {
+		return virt.Domain{}, fmt.Errorf("redefine domain: %w", err)
+	}
+	defined.Free()
+	return b.Get(ctx, spec.Name)
+}
+
 func (b *Backend) DefineExisting(ctx context.Context, spec virt.Spec) (virt.Domain, error) {
 	if !virt.NamePattern.MatchString(spec.Name) {
 		return virt.Domain{}, fmt.Errorf("%w: name must match %s", virt.ErrInvalid, virt.NamePattern)

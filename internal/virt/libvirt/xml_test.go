@@ -165,6 +165,31 @@ func TestBuildDomainXMLNoNetwork(t *testing.T) {
 	}
 }
 
+func TestBuildDomainXMLExtraDevices(t *testing.T) {
+	spec := baseSpec()
+	spec.ExtraDisks = []virt.Disk{
+		{Path: "/data/one.qcow2", Format: "qcow2"},
+		{Path: "/data/two.qcow2", Format: "qcow2"},
+	}
+	spec.ExtraInterfaces = []virt.Interface{
+		{Network: "default"},
+		{Bridge: "br0", MAC: "52:54:00:aa:bb:cc"},
+	}
+	xml := buildDomainXML(spec)
+
+	for _, want := range []string{"<target dev='vdb'", "<target dev='vdc'", "/data/one.qcow2", "/data/two.qcow2"} {
+		if !strings.Contains(xml, want) {
+			t.Fatalf("missing %q in:\n%s", want, xml)
+		}
+	}
+	if n := strings.Count(xml, "<interface type="); n != 3 {
+		t.Fatalf("expected three interfaces (primary + two), got %d:\n%s", n, xml)
+	}
+	if !strings.Contains(xml, "<source bridge='br0'/>") {
+		t.Fatalf("the bridge card is missing:\n%s", xml)
+	}
+}
+
 func TestBuildDomainXMLBootOrder(t *testing.T) {
 	spec := baseSpec()
 	spec.ISO = "/srv/iso/debian.iso"

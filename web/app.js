@@ -2,6 +2,7 @@
 
 let token = localStorage.getItem("atom-virt-token") || "";
 let session = localStorage.getItem("atom-virt-session") || "";
+let editing = null; // the vm currently open in the edit form
 let currentUser = null;
 let authRequired = false;
 
@@ -98,6 +99,9 @@ function renderVMs() {
       }
       if (can("console")) {
         actions.append(el("button", { class: "small ghost", text: "Консоль", onclick: () => openConsole(vm.name) }));
+      }
+      if (write) {
+        actions.append(el("button", { class: "small ghost", text: "Изменить", onclick: () => openEditVM(vm) }));
       }
       actions.append(el("button", { class: "small ghost", text: "Снапшоты", onclick: () => openSnapshots(vm.name) }));
     } else {
@@ -1293,6 +1297,19 @@ function showTab(name) {
   if (name === "tasks") loadTasks().catch((e) => toast(e.message, true));
 }
 
+function openEditVM(vm) {
+  editing = vm;
+  const form = document.getElementById("editvm");
+  document.getElementById("editvm-title").textContent = "Изменить · " + vm.name;
+  form.elements["memory_mib"].value = vm.memory_mib || 1024;
+  form.elements["vcpus"].value = vm.vcpus || 1;
+  form.elements["iso"].value = vm.iso || "";
+  form.elements["disk_gib"].value = "";
+  form.elements["nic"].value = "";
+  form.classList.remove("hidden");
+  form.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
 function bindForms() {
   const newVM = document.getElementById("newvm");
   document.getElementById("newvmtoggle").onclick = () => {
@@ -1318,6 +1335,48 @@ function bindForms() {
       toast("создана: " + payload.name);
       newVM.reset();
       newVM.classList.add("hidden");
+      await loadAll();
+    } catch (e) {
+      toast(e.message, true);
+    }
+  });
+
+  const editVM = document.getElementById("editvm");
+  document.getElementById("editvmcancel").onclick = () => editVM.classList.add("hidden");
+
+  editVM.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const f = editVM.elements;
+    const vm = editing;
+    if (!vm) {
+      editVM.classList.add("hidden");
+      return;
+    }
+    // The lists are sent in full: the server treats a missing key as "keep" and
+    // an empty list as "detach everything", so the panel always states exactly
+    // what the machine should end up with.
+    const extraDisks = (vm.disks || []).slice(1).map((d) => ({ path: d.path }));
+    const added = Number(f["disk_gib"].value) || 0;
+    if (added > 0) extraDisks.push({ size_gib: added });
+
+    const extraNics = (vm.interfaces || []).slice(1).map((i) =>
+      i.network ? { network: i.network } : { bridge: i.bridge, mac: i.mac });
+    const nic = f["nic"].value.trim();
+    if (nic) extraNics.push({ network: nic });
+
+    const payload = {
+      memory_mib: Number(f["memory_mib"].value) || 0,
+      vcpus: Number(f["vcpus"].value) || 0,
+      iso: f["iso"].value.trim(),
+      extra_disks: extraDisks,
+      extra_interfaces: extraNics,
+    };
+    try {
+      await api("/vms/" + encodeURIComponent(vm.name), { method: "PUT", body: JSON.stringify(payload) });
+      toast("конфигурация обновлена: " + vm.name);
+      editVM.reset();
+      editVM.classList.add("hidden");
+      editing = null;
       await loadAll();
     } catch (e) {
       toast(e.message, true);

@@ -108,10 +108,12 @@ func (s *Server) routeVMs(w http.ResponseWriter, r *http.Request, seg []string) 
 		switch r.Method {
 		case http.MethodGet:
 			s.handleGetVM(w, r, name)
+		case http.MethodPut:
+			s.handleUpdateVM(w, r, name)
 		case http.MethodDelete:
 			s.handleDeleteVM(w, r, name)
 		default:
-			methodNotAllowed(w, "GET, DELETE")
+			methodNotAllowed(w, "GET, PUT, DELETE")
 		}
 	case 3:
 		name, action := seg[1], seg[2]

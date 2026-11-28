@@ -52,6 +52,25 @@
       </div>
     </form>
 
+    <form id="editvm" class="card hidden">
+      <div class="row"><h3 id="editvm-title">Изменить</h3></div>
+      <div class="grid">
+        <label>Память, МиБ<input name="memory_mib" type="number" min="128" step="128" required></label>
+        <label>vCPU<input name="vcpus" type="number" min="1" max="128" required></label>
+        <label>ISO<input name="iso" placeholder="путь на хосте; пусто — отсоединить"></label>
+        <label>Добавить диск, ГиБ<input name="disk_gib" type="number" min="0" placeholder="0 — не добавлять"></label>
+        <label>Добавить сеть<input name="nic" placeholder="имя сети libvirt"></label>
+      </div>
+      <div class="note">
+        Конфигурацию меняют только у выключенной машины. Уже добавленные диски и карты
+        сохраняются; присланный пустой список отсоединил бы их.
+      </div>
+      <div class="row end">
+        <button type="button" class="ghost" id="editvmcancel">Отмена</button>
+        <button type="submit">Сохранить</button>
+      </div>
+    </form>
+
     <table>
       <thead>
         <tr><th>Имя</th><th>Состояние</th><th>IP</th><th>vCPU</th><th>Память</th><th>Шаблон</th><th>Действия</th></tr>

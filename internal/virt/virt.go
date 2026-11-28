@@ -224,6 +224,11 @@ type Spec struct {
 	// for the restore test: an old or untrusted copy must not appear on the
 	// production network.
 	NoNetwork bool
+	// ExtraDisks are data disks besides the boot disk, and ExtraInterfaces are
+	// network cards besides the primary one. Both are used when editing an
+	// existing machine; creation leaves them empty.
+	ExtraDisks      []Disk
+	ExtraInterfaces []Interface
 }
 
 // NamePattern is the set of names atom-virt accepts. Names end up in file
@@ -395,6 +400,11 @@ type Backend interface {
 	// how a restored backup becomes a machine again: the disk was extracted
 	// first, so nothing needs creating here.
 	DefineExisting(ctx context.Context, spec Spec) (Domain, error)
+
+	// Update redefines a machine's configuration: CPU, memory, ISO, extra disks
+	// and extra network cards. The machine must be shut off - changing the
+	// hardware of a running guest is hotplug, which is a separate promise.
+	Update(ctx context.Context, spec Spec) (Domain, error)
 
 	// Start boots a defined domain.
 	Start(ctx context.Context, name string) error

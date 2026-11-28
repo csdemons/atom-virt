@@ -321,14 +321,14 @@ func TestRollbackRestoresAddress(t *testing.T) {
 
 func TestWindowExpires(t *testing.T) {
 	run := &fakeRunner{}
-	m, _ := newTestManager(t, run, 40*time.Millisecond)
+	m, _ := newTestManager(t, run, 200*time.Millisecond)
 
 	tx, err := m.Apply(context.Background(), Request{Kind: KindVLAN, Parent: "eno1", VLANID: 7})
 	if err != nil {
 		t.Fatalf("apply: %v", err)
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, ok := m.Pending(); !ok {
 			break

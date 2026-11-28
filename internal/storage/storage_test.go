@@ -244,6 +244,27 @@ func TestRequireMountCatchesLostMount(t *testing.T) {
 	}
 }
 
+func TestRequireMountIgnoresContainingMount(t *testing.T) {
+	ctx := context.Background()
+	path := "/mnt/san"
+
+	// This is what findmnt really prints on a host when the SAN is gone: the
+	// mount that contains the directory, not the directory itself.
+	host := &fakeHost{
+		exists: map[string]bool{path: true},
+		respond: func(name string, args []string) (string, error) {
+			if name == "findmnt" {
+				return "/\n", nil
+			}
+			return "", nil
+		},
+	}
+	st := New(host).Status(ctx, Config{Name: "san", Kind: KindDir, Path: path, RequireMount: true})
+	if st.Active {
+		t.Fatal("a directory under / is not a mount point")
+	}
+}
+
 func TestDirWithoutRequireMount(t *testing.T) {
 	ctx := context.Background()
 	path := "/var/lib/atom-virt/disks"

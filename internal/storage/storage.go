@@ -200,14 +200,27 @@ func (m *Manager) Status(ctx context.Context, cfg Config) Status {
 	return st
 }
 
-// isMountPoint asks findmnt rather than comparing device numbers: it answers
-// the same question for bind mounts and network filesystems.
+// isMountPoint reports whether path is itself a mount point.
+//
+// findmnt --target answers with the mount that CONTAINS the path, so a plain
+// directory under / or /tmp reports "/" and a naive "output is not empty" check
+// calls every directory a mount point. The paths have to be compared.
 func (m *Manager) isMountPoint(ctx context.Context, path string) bool {
 	out, err := m.host.Run(ctx, "findmnt", "-n", "-o", "TARGET", "--target", path)
 	if err != nil {
 		return false
 	}
-	return strings.TrimSpace(string(out)) != ""
+	found := strings.TrimSpace(string(out))
+	if found == "" {
+		return false
+	}
+
+	if a, err := filepath.EvalSymlinks(found); err == nil {
+		if b, err := filepath.EvalSymlinks(path); err == nil {
+			return a == b
+		}
+	}
+	return filepath.Clean(found) == filepath.Clean(path)
 }
 
 func (m *Manager) attachDir(ctx context.Context, cfg Config) (Status, error) {

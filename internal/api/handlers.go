@@ -108,6 +108,10 @@ func (s *Server) routeVMs(w http.ResponseWriter, r *http.Request, seg []string) 
 		}
 	case 2:
 		name := seg[1]
+		if name == "import" && r.Method == http.MethodPost {
+			s.handleImportVM(w, r)
+			return
+		}
 		switch r.Method {
 		case http.MethodGet:
 			s.handleGetVM(w, r, name)
@@ -147,6 +151,8 @@ func (s *Server) routeVMs(w http.ResponseWriter, r *http.Request, seg []string) 
 			s.handleBackupVM(w, r, name)
 		case "autostart":
 			s.handleVMAutostart(w, r, name)
+		case "resize":
+			s.handleResizeVM(w, r, name)
 		case "console":
 			if r.Method != http.MethodGet {
 				methodNotAllowed(w, "GET")

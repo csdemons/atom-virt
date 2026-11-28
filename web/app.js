@@ -102,6 +102,9 @@ function renderVMs() {
       }
       if (write) {
         actions.append(el("button", { class: "small ghost", text: "Изменить", onclick: () => openEditVM(vm) }));
+        if (vm.state !== "running") {
+          actions.append(el("button", { class: "small ghost", text: "Диск", onclick: () => resizeDisk(vm) }));
+        }
       }
       actions.append(el("button", { class: "small ghost", text: "Снапшоты", onclick: () => openSnapshots(vm.name) }));
     } else {
@@ -1321,6 +1324,16 @@ function showTab(name) {
   if (name === "tasks") loadTasks().catch((e) => toast(e.message, true));
 }
 
+// fillSelect replaces the options of a select with the given values.
+function fillSelect(select, values) {
+  const previous = select.value;
+  select.replaceChildren();
+  for (const value of values) {
+    select.append(el("option", { value: value, text: value }));
+  }
+  if (previous && values.includes(previous)) select.value = previous;
+}
+
 function openEditVM(vm) {
   editing = vm;
   const form = document.getElementById("editvm");
@@ -1335,6 +1348,28 @@ function openEditVM(vm) {
   form.elements["start_delay"].value = vm.start_delay_seconds || 0;
   form.classList.remove("hidden");
   form.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+// resizeDisk grows the boot disk. qemu-img refuses to shrink without an extra
+// flag, so a smaller number is an error from the tool, not a silent truncation.
+async function resizeDisk(vm) {
+  const answer = window.prompt("Новый размер диска " + vm.name + ", ГиБ", "20");
+  if (answer === null) return;
+  const size = Number(answer);
+  if (!size || size < 1) {
+    toast("нужен размер в ГиБ", true);
+    return;
+  }
+  try {
+    await api("/vms/" + encodeURIComponent(vm.name) + "/resize", {
+      method: "POST",
+      body: JSON.stringify({ size_gib: size }),
+    });
+    toast("диск расширен до " + size + " ГиБ; внутри гостя нужен growpart + resize2fs");
+    await loadAll();
+  } catch (e) {
+    toast(e.message, true);
+  }
 }
 
 function bindForms() {
@@ -1414,6 +1449,38 @@ function bindForms() {
       editVM.reset();
       editVM.classList.add("hidden");
       editing = null;
+      await loadAll();
+    } catch (e) {
+      toast(e.message, true);
+    }
+  });
+
+  const importVM = document.getElementById("importvm");
+  document.getElementById("importtoggle").onclick = () => {
+    fillSelect(document.getElementById("import-network-select"), state.networks.map((n) => n.name));
+    fillSelect(document.getElementById("import-datastore-select"), state.datastores.map((d) => d.name));
+    importVM.classList.remove("hidden");
+  };
+  document.getElementById("importcancel").onclick = () => importVM.classList.add("hidden");
+  importVM.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const f = importVM.elements;
+    try {
+      await api("/vms/import", {
+        method: "POST",
+        body: JSON.stringify({
+          name: f["name"].value.trim(),
+          source: f["source"].value.trim(),
+          memory_mib: Number(f["memory_mib"].value) || 0,
+          vcpus: Number(f["vcpus"].value) || 0,
+          network: f["network"].value,
+          datastore: f["datastore"].value,
+          verify: f["verify"].checked,
+        }),
+      });
+      toast("импортирована: " + f["name"].value.trim());
+      importVM.reset();
+      importVM.classList.add("hidden");
       await loadAll();
     } catch (e) {
       toast(e.message, true);

@@ -67,6 +67,10 @@ func (copyRunner) Run(ctx context.Context, name string, args ...string) ([]byte,
 	if args[0] == "check" {
 		return nil, nil
 	}
+	// qemu-img resize <path> <size>: the fake keeps the file as is.
+	if args[0] == "resize" {
+		return nil, nil
+	}
 	// qemu-img create -f qcow2 <path> <size>: creating a data disk.
 	if args[0] == "create" && len(args) >= 2 {
 		path := args[len(args)-2]
@@ -1787,6 +1791,110 @@ func TestAutostartValidation(t *testing.T) {
 		"enabled": true, "delay_seconds": 7200,
 	}); code != http.StatusBadRequest {
 		t.Fatalf("huge delay: want 400, got %d", code)
+	}
+}
+
+// TestImportVMDK covers the VMware migration path: an existing disk becomes a
+// machine without the panel ever overwriting anything.
+func TestImportVMDK(t *testing.T) {
+	h := newHarness(t, "")
+	src := filepath.Join(h.dir, "legacy-server.vmdk")
+	if err := os.WriteFile(src, []byte("vmdk-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code, vm := h.do(t, http.MethodPost, "/api/v1/vms/import", map[string]interface{}{
+		"name": "legacy", "source": src, "memory_mib": 4096, "vcpus": 4,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("import: want 201, got %d (%v)", code, vm)
+	}
+	if vm["name"] != "legacy" || vm["memory_mib"] != float64(4096) {
+		t.Fatalf("unexpected vm: %v", vm)
+	}
+	if _, err := os.Stat(filepath.Join(h.dir, "disks", "legacy.qcow2")); err != nil {
+		t.Fatalf("the converted disk is missing: %v", err)
+	}
+
+	// The same name twice must not touch the existing machine.
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/import", map[string]interface{}{
+		"name": "legacy", "source": src,
+	}); code != http.StatusConflict {
+		t.Fatalf("duplicate import: want 409, got %d", code)
+	}
+
+	// An unrelated file is not a disk image.
+	txt := filepath.Join(h.dir, "notes.txt")
+	if err := os.WriteFile(txt, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/import", map[string]interface{}{
+		"name": "other", "source": txt,
+	}); code != http.StatusBadRequest {
+		t.Fatalf("unsupported format: want 400, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/import", map[string]interface{}{
+		"name": "ghost", "source": filepath.Join(h.dir, "nope.vmdk"),
+	}); code != http.StatusBadRequest {
+		t.Fatalf("missing source: want 400, got %d", code)
+	}
+}
+
+// TestImportWithVerification boots the imported machine once in isolation and
+// leaves it shut off with the real network attached.
+func TestImportWithVerification(t *testing.T) {
+	h := newHarness(t, "")
+	src := filepath.Join(h.dir, "appliance.vmdk")
+	if err := os.WriteFile(src, []byte("vmdk"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code, vm := h.do(t, http.MethodPost, "/api/v1/vms/import", map[string]interface{}{
+		"name": "checked", "source": src, "verify": true,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("import with verify: want 201, got %d (%v)", code, vm)
+	}
+	if vm["state"] != "shutoff" {
+		t.Fatalf("the machine must be left shut off after verification: %v", vm["state"])
+	}
+	d, err := h.hv.Get(context.Background(), "checked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(d.Interfaces) != 1 {
+		t.Fatalf("the real network card was not attached back: %v", d.Interfaces)
+	}
+}
+
+func TestResizeDisk(t *testing.T) {
+	h := newHarness(t, "")
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "grow-vm", "template": "debian-12",
+	}); code != http.StatusCreated {
+		t.Fatalf("create: want 201, got %d", code)
+	}
+
+	code, body := h.do(t, http.MethodPost, "/api/v1/vms/grow-vm/resize", map[string]interface{}{
+		"size_gib": 40,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("resize: want 200, got %d (%v)", code, body)
+	}
+
+	// Growing a running machine's disk is not something we do behind its back.
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/grow-vm/start", nil); code != http.StatusOK {
+		t.Fatalf("start: want 200, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/grow-vm/resize", map[string]interface{}{
+		"size_gib": 60,
+	}); code != http.StatusConflict {
+		t.Fatalf("resize while running: want 409, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/grow-vm/resize", map[string]interface{}{
+		"size_gib": 0,
+	}); code != http.StatusConflict && code != http.StatusBadRequest {
+		t.Fatalf("bad size: got %d", code)
 	}
 }
 

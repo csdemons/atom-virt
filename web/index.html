@@ -34,7 +34,29 @@
     <div class="row">
       <h2>Виртуальные машины</h2>
       <button id="newvmtoggle">Создать</button>
+      <button id="importtoggle" class="ghost">Импорт VMDK</button>
     </div>
+
+    <form id="importvm" class="card hidden">
+      <div class="row"><h3>Импорт существующей машины</h3></div>
+      <div class="grid">
+        <label>Имя<input name="name" placeholder="legacy-web" pattern="[a-z0-9][a-z0-9-]*" required></label>
+        <label>Файл на хосте<input name="source" placeholder="/srv/vmware/legacy/legacy.vmdk" required></label>
+        <label>Память, МиБ<input name="memory_mib" type="number" min="128" value="2048"></label>
+        <label>vCPU<input name="vcpus" type="number" min="1" value="2"></label>
+        <label>Сеть<select name="network" id="import-network-select"></select></label>
+        <label>Датастор<select name="datastore" id="import-datastore-select"></select></label>
+        <label class="inline"><input type="checkbox" name="verify" checked> проверить загрузку перед выдачей</label>
+      </div>
+      <div class="note">
+        Образ конвертируется в qcow2 и публикуется атомарно: существующий файл не перезапишется.
+        С проверкой машина один раз загрузится <b>без сети</b>, и только потом получит рабочую сеть.
+      </div>
+      <div class="row end">
+        <button type="button" class="ghost" id="importcancel">Отмена</button>
+        <button type="submit">Импортировать</button>
+      </div>
+    </form>
 
     <form id="newvm" class="card hidden">
       <div class="grid">

@@ -137,6 +137,33 @@ func TestGuardWaitsForTheWindow(t *testing.T) {
 	}
 }
 
+// TestRollbackRecordExistsBeforeCommands is the crash case: the process may die
+// between two ip commands, so the record has to be on disk before the first one.
+func TestRollbackRecordExistsBeforeCommands(t *testing.T) {
+	ctx := context.Background()
+	conf := filepath.Join(t.TempDir(), "interfaces.atom-virt")
+	dir := filepath.Dir(conf)
+	pendingPath := filepath.Join(dir, "net-pending.json")
+
+	var seenBeforeCommand bool
+	run := &fakeRunner{respond: func(name string, args []string) (string, error) {
+		if name == "ip" && len(args) > 1 && args[0] == "link" && args[1] == "add" {
+			if _, err := os.Stat(pendingPath); err == nil {
+				seenBeforeCommand = true
+			}
+		}
+		return "", nil
+	}}
+	m := New(run, dir, conf, time.Minute)
+
+	if _, err := m.Apply(ctx, Request{Kind: KindBridge, Name: "br12", Ports: []string{"eno2"}}); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if !seenBeforeCommand {
+		t.Fatal("the rollback record must exist before the first ip command runs")
+	}
+}
+
 func TestInterfaces(t *testing.T) {
 	m, _ := newTestManager(t, &fakeRunner{}, time.Minute)
 	ifaces, err := m.Interfaces(context.Background())

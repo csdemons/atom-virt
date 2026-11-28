@@ -225,11 +225,17 @@ func (b *Backend) Update(ctx context.Context, spec virt.Spec) (virt.Domain, erro
 		b.mu.Unlock()
 		return virt.Domain{}, fmt.Errorf("redefine domain: %w", err)
 	}
+
+	// Describe the object we just defined while the lock is still held. Going
+	// back through Get would take the same mutex and deadlock; it would also
+	// re-look-up a domain that is already in hand.
+	dom, err := b.describe(defined)
 	defined.Free()
 	b.mu.Unlock()
-
-	// Get locks the mutex itself, so it must be called after unlocking.
-	return b.Get(ctx, spec.Name)
+	if err != nil {
+		return virt.Domain{}, err
+	}
+	return dom, nil
 }
 
 func (b *Backend) DefineExisting(ctx context.Context, spec virt.Spec) (virt.Domain, error) {

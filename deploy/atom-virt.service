@@ -27,13 +27,22 @@ RestartSec=5
 # be longer than -shutdown-timeout plus the grace period we give them.
 TimeoutStopSec=180
 
+# Host networking is changed from the panel, and `ip link add` needs exactly one
+# capability. Granting it here keeps the service an ordinary user: no root, no
+# CAP_DAC_OVERRIDE, nothing else from the root set.
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+
 # The control plane only writes its own data directory. Images are opened by
 # qemu, which runs under libvirtd's own confinement, not here.
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+# /etc/network/interfaces.d/atom-virt is owned by the service so a confirmed
+# change can be written without root.
 ReadWritePaths=/var/lib/atom-virt
+ReadWritePaths=/etc/network/interfaces.d
 RestrictSUIDSGID=yes
 LockPersonality=yes
 

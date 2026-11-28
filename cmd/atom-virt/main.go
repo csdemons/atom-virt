@@ -23,6 +23,7 @@ import (
 	"atom-virt/internal/netcfg"
 	"atom-virt/internal/storage"
 	"atom-virt/internal/store"
+	"atom-virt/internal/sysinfo"
 	"atom-virt/internal/update"
 	"atom-virt/internal/virt"
 	"atom-virt/internal/virt/fake"
@@ -164,7 +165,7 @@ func main() {
 		// Host network changes need CAP_NET_ADMIN; the packaged unit runs as an
 		// ordinary user on purpose, so the panel reports the limitation instead
 		// of failing with a raw ip(8) error.
-		Privileged: os.Geteuid() == 0,
+		Privileged: sysinfo.NetAdmin(),
 	}, api.Deps{
 		Hypervisor: hv,
 		Store:      st,

@@ -218,6 +218,14 @@ func (m *Manager) Apply(ctx context.Context, req Request) (Transaction, error) {
 		State:   StatePending,
 	}
 	tx.OldGateway, tx.OldGatewayDev = m.defaultRoute(ctx)
+	tx.Deadline = m.now().Add(m.window)
+
+	// The rollback record is written BEFORE the first command runs. If the
+	// process dies halfway, the guard must still find how to get back; writing
+	// it afterwards left a window in which a half-applied network had no undo.
+	if err := m.persistPending(tx); err != nil {
+		return Transaction{}, fmt.Errorf("record pending change: %w", err)
+	}
 
 	// Run forward. If a step fails, undo what already ran: the host must not be
 	// left half-configured even before the window starts.
@@ -225,18 +233,16 @@ func (m *Manager) Apply(ctx context.Context, req Request) (Transaction, error) {
 		if out, err := m.run.Run(ctx, "ip", cmd.Args...); err != nil {
 			tx.Error = fmt.Sprintf("%s: %v: %s", cmd.String(), err, strings.TrimSpace(string(out)))
 			m.undoAll(ctx, tx, ifaces)
+			m.clearPending()
 			return Transaction{}, errors.New(tx.Error)
 		}
 		tx.Applied = append(tx.Applied, cmd.String())
 	}
 
-	tx.Deadline = m.now().Add(m.window)
-
-	// The pending change is written to disk before the operator is told about
-	// it. A panel that dies inside the confirmation window must not leave the
-	// host half-configured with no record of how to get back.
+	// Keep the record in step with what actually ran.
 	if err := m.persistPending(tx); err != nil {
 		m.undoAll(ctx, tx, ifaces)
+		m.clearPending()
 		return Transaction{}, fmt.Errorf("record pending change: %w", err)
 	}
 

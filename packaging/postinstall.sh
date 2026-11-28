@@ -22,6 +22,19 @@ install -d -m 0750 -o atom-virt -g atom-virt /var/lib/atom-virt/templates
 install -d -m 0750 -o atom-virt -g atom-virt /var/lib/atom-virt/backups
 install -d -m 0755 -o root -g root /etc/atom-virt
 
+# The service holds CAP_NET_ADMIN for ip(8) but writes no files as root, so the
+# ifupdown fragment it generates has to be writable by it.
+if [ -d /etc/network/interfaces.d ]; then
+    touch /etc/network/interfaces.d/atom-virt
+    chown atom-virt:atom-virt /etc/network/interfaces.d/atom-virt
+    chmod 0644 /etc/network/interfaces.d/atom-virt
+    if ! grep -qs 'interfaces.d' /etc/network/interfaces; then
+        echo "ВНИМАНИЕ: /etc/network/interfaces не включает interfaces.d/*,"
+        echo "          изменения сети не переживут перезагрузку. Добавьте строку:"
+        echo "          source /etc/network/interfaces.d/*"
+    fi
+fi
+
 if [ -d /etc/systemd/system ]; then
     systemctl daemon-reload || true
 fi

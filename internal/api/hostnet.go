@@ -90,8 +90,8 @@ func (s *Server) handleNetworkApply(w http.ResponseWriter, r *http.Request) {
 		// Saying this plainly beats a raw "Operation not permitted" from ip(8)
 		// after the operator has already picked a bridge and an address.
 		s.failf(w, http.StatusNotImplemented, "not_implemented",
-			"изменение сети хоста требует прав root: запустите сервис с CAP_NET_ADMIN "+
-				"или настройте мосты средствами ОС. Планирование доступно без прав.")
+			"изменение сети хоста требует CAP_NET_ADMIN: пакет даёт его юниту "+
+				"автоматически, а при ручном запуске нужен root. Планирование доступно без прав.")
 		return
 	}
 	var req netcfg.Request

@@ -190,7 +190,16 @@ func (m *Manager) Status(ctx context.Context, cfg Config) Status {
 		}
 	case KindISCSI:
 		st.Device = DevicePath(cfg.Portal, cfg.Target, cfg.LUN)
-		st.Active = m.mountTarget(ctx, st.Device) != ""
+		mountedAt := m.mountTarget(ctx, st.Device)
+		st.Active = mountedAt != "" && samePath(mountedAt, cfg.Path)
+		switch {
+		case mountedAt == "":
+			st.Message = "LUN не смонтирован"
+		case !samePath(mountedAt, cfg.Path):
+			// The LUN is mounted, but somewhere else. Treating this as healthy
+			// would write images into the plain directory under cfg.Path.
+			st.Message = fmt.Sprintf("LUN смонтирован в %s, а датастор указывает на %s", mountedAt, cfg.Path)
+		}
 	}
 	if st.Active {
 		if free, total, err := m.host.DiskUsage(cfg.Path); err == nil {
@@ -198,6 +207,21 @@ func (m *Manager) Status(ctx context.Context, cfg Config) Status {
 		}
 	}
 	return st
+}
+
+// samePath compares two paths after following symlinks, because /mnt/san and
+// /mnt/san/ describe the same mount and a device can be mounted under a
+// symlinked path.
+func samePath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if ra, err := filepath.EvalSymlinks(a); err == nil {
+		if rb, err := filepath.EvalSymlinks(b); err == nil {
+			return ra == rb
+		}
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
 }
 
 // isMountPoint reports whether path is itself a mount point.
@@ -288,6 +312,10 @@ func (m *Manager) attachISCSI(ctx context.Context, cfg Config) (Status, error) {
 
 	st := m.Status(ctx, cfg)
 	st.Device = device
+	if !st.Active {
+		// Mounted elsewhere, or not at all: report it instead of claiming success.
+		return Status{}, fmt.Errorf("%w: %s", ErrInvalid, st.Message)
+	}
 	st.Active = true
 	if free, total, err := m.host.DiskUsage(cfg.Path); err == nil {
 		st.Free, st.Total = free, total

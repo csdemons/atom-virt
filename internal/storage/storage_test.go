@@ -101,14 +101,23 @@ func TestAttachISCSI(t *testing.T) {
 	cfg := Config{Name: "san", Kind: KindISCSI, Path: "/mnt/san", Portal: "10.0.0.5:3260", Target: "iqn.test"}
 	device := DevicePath(cfg.Portal, cfg.Target, 0)
 
+	// The fake is stateful on purpose: findmnt reports the mount only after the
+	// mount command ran, which is what the real host does.
+	mounted := false
 	host := &fakeHost{
 		exists: map[string]bool{device: true},
 		respond: func(name string, args []string) (string, error) {
 			switch name {
 			case "blkid":
 				return "ext4\n", nil
+			case "mount":
+				mounted = true
+				return "", nil
 			case "findmnt":
-				return "", nil // not mounted yet
+				if mounted {
+					return cfg.Path + "\n", nil
+				}
+				return "", nil
 			}
 			return "", nil
 		},
@@ -277,6 +286,37 @@ func TestDirWithoutRequireMount(t *testing.T) {
 	}
 	if host.called("findmnt") {
 		t.Fatal("no mount check is needed unless the datastore asks for it")
+	}
+}
+
+// TestISCSIRequiresTheExpectedMountPoint covers the second silent write path:
+// the LUN is mounted, but somewhere else, so cfg.Path is a plain directory and
+// images would land on the local disk.
+func TestISCSIRequiresTheExpectedMountPoint(t *testing.T) {
+	ctx := context.Background()
+	cfg := Config{Name: "san", Kind: KindISCSI, Path: "/mnt/san", Portal: "10.0.0.5:3260", Target: "iqn.test"}
+	device := DevicePath(cfg.Portal, cfg.Target, 0)
+
+	host := &fakeHost{
+		exists: map[string]bool{device: true, cfg.Path: true},
+		respond: func(name string, args []string) (string, error) {
+			if name == "findmnt" {
+				return "/mnt/somewhere-else\n", nil
+			}
+			return "", nil
+		},
+	}
+	m := New(host)
+
+	st := m.Status(ctx, cfg)
+	if st.Active {
+		t.Fatal("a LUN mounted at another path must not count as this datastore")
+	}
+	if !strings.Contains(st.Message, "смонтирован в") {
+		t.Fatalf("the reason must name the real mount point, got %q", st.Message)
+	}
+	if _, err := m.Attach(ctx, cfg); err == nil {
+		t.Fatal("attach must refuse a LUN mounted somewhere else")
 	}
 }
 

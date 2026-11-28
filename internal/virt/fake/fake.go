@@ -191,6 +191,46 @@ func (b *Backend) Update(ctx context.Context, spec virt.Spec) (virt.Domain, erro
 	return *cur, nil
 }
 
+// disksFromSpec builds the boot disk plus any data disks, the same list the
+// real XML renderer would produce.
+func disksFromSpec(spec virt.Spec) []virt.Disk {
+	format := spec.DiskFormat
+	if format == "" {
+		format = "qcow2"
+	}
+	out := []virt.Disk{{Target: "vda", Path: spec.DiskPath, Format: format}}
+	for i, d := range spec.ExtraDisks {
+		target := d.Target
+		if target == "" {
+			target = fmt.Sprintf("vd%c", 'b'+i)
+		}
+		f := d.Format
+		if f == "" {
+			f = "qcow2"
+		}
+		out = append(out, virt.Disk{Target: target, Path: d.Path, Format: f})
+	}
+	return out
+}
+
+// ifacesFromSpec builds the primary card plus any extra cards.
+func ifacesFromSpec(spec virt.Spec, mac string) []virt.Interface {
+	out := []virt.Interface{{MAC: mac, Network: spec.Network, Bridge: spec.Bridge, Model: "virtio"}}
+	if spec.NoNetwork {
+		out = nil
+	}
+	for _, nic := range spec.ExtraInterfaces {
+		model := nic.Model
+		if model == "" {
+			model = "virtio"
+		}
+		out = append(out, virt.Interface{
+			MAC: nic.MAC, Network: nic.Network, Bridge: nic.Bridge, Model: model,
+		})
+	}
+	return out
+}
+
 func primaryMAC(d *virt.Domain) string {
 	if len(d.Interfaces) > 0 {
 		return d.Interfaces[0].MAC
@@ -233,8 +273,8 @@ func (b *Backend) DefineExisting(ctx context.Context, spec virt.Spec) (virt.Doma
 		MemoryMiB:  spec.MemoryMiB,
 		VCPUs:      spec.VCPUs,
 		Persistent: true,
-		Disks:      []virt.Disk{{Target: "vda", Path: spec.DiskPath, Format: spec.DiskFormat}},
-		Interfaces: []virt.Interface{{MAC: mac, Network: spec.Network, Bridge: spec.Bridge, Model: "virtio"}},
+		Disks:      disksFromSpec(spec),
+		Interfaces: ifacesFromSpec(spec, mac),
 		Firmware:   spec.Firmware,
 		SecureBoot: spec.SecureBoot,
 		TPM:        spec.TPM,

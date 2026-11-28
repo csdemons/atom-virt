@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -144,11 +145,16 @@ func (s *Server) backupVM(ctx context.Context, name, actor string) (backup.Archi
 	}
 
 	vm, _ := s.st.GetVM(name)
-	disk := vm.DiskPath
-	if disk == "" && len(d.Disks) > 0 {
-		disk = d.Disks[0].Path
+	var disks []string
+	for _, dk := range d.Disks {
+		if dk.Path != "" {
+			disks = append(disks, dk.Path)
+		}
 	}
-	if disk == "" {
+	if len(disks) == 0 && vm.DiskPath != "" {
+		disks = []string{vm.DiskPath}
+	}
+	if len(disks) == 0 {
 		return backup.Archive{}, fmt.Errorf("%w: у машины %s нет диска", virt.ErrInvalid, name)
 	}
 
@@ -157,17 +163,12 @@ func (s *Server) backupVM(ctx context.Context, name, actor string) (backup.Archi
 		return backup.Archive{}, fmt.Errorf("каталог копий %s недоступен для записи: %s", target.Path, target.Message)
 	}
 
-	network := ""
-	if len(d.Interfaces) > 0 {
-		network = d.Interfaces[0].Network
-	}
 	meta := backup.Meta{
 		Name:        name,
 		Template:    vm.Template,
 		Description: vm.Description,
 		MemoryMiB:   d.MemoryMiB,
 		VCPUs:       d.VCPUs,
-		Network:     network,
 		DiskFormat:  "qcow2",
 		Firmware:    d.Firmware,
 		SecureBoot:  d.SecureBoot,
@@ -178,7 +179,48 @@ func (s *Server) backupVM(ctx context.Context, name, actor string) (backup.Archi
 		SourceHost:  s.cfg.NodeName,
 		Actor:       actor,
 	}
-	return backup.Create(ctx, s.backupRun, qemuImgPath(), disk, s.backupDir(), meta, time.Now())
+	for _, nic := range d.Interfaces {
+		meta.NICs = append(meta.NICs, backup.NIC{Network: nic.Network, Bridge: nic.Bridge, MAC: nic.MAC})
+	}
+	if len(meta.NICs) > 0 {
+		meta.Network = meta.NICs[0].Network
+	}
+
+	// UEFI variables and TPM state live in root-owned directories. Capture them
+	// when readable and say so in meta when not: a restore without NVRAM is a
+	// different machine for Windows guests, and silently pretending otherwise
+	// would be worse than a warning.
+	src := backup.Source{
+		Disks:  disks,
+		NVRAM:  libvirtNVRAMPath(name),
+		TPMDir: libvirtTPMDir(d.UUID),
+	}
+	if src.NVRAM != "" {
+		if _, err := os.Stat(src.NVRAM); err != nil {
+			src.NVRAM = ""
+		}
+	}
+	if src.TPMDir != "" {
+		if _, err := os.Stat(src.TPMDir); err != nil {
+			src.TPMDir = ""
+		}
+	}
+
+	return backup.Create(ctx, s.backupRun, qemuImgPath(), src, s.backupDir(), meta, time.Now())
+}
+
+// libvirtNVRAMPath is where libvirt keeps the variable store of a UEFI domain
+// defined by name with firmware='efi'.
+func libvirtNVRAMPath(name string) string {
+	return filepath.Join("/var/lib/libvirt/qemu/nvram", name+"_VARS.fd")
+}
+
+// libvirtTPMDir is the swtpm state directory of a domain.
+func libvirtTPMDir(uuid string) string {
+	if uuid == "" {
+		return ""
+	}
+	return filepath.Join("/var/lib/libvirt/swtpm", uuid)
 }
 
 // handleBackupVM writes one VM into an archive. The VM must be stopped: a disk
@@ -228,6 +270,49 @@ func publishNoClobber(src, dst string) error {
 	}
 	return fmt.Errorf("датастор не поддерживает атомарную публикацию без перезаписи "+
 		"(нужны hard links): %w", err)
+}
+
+// copyInto writes src to dst, creating the parent directory when possible. It
+// is used for the UEFI variable store, which belongs to libvirt's own tree.
+func copyInto(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// copyDirInto copies every file under src into dst, keeping the layout.
+func copyDirInto(src, dst string) error {
+	if dst == "" {
+		return fmt.Errorf("целевой каталог неизвестен")
+	}
+	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		return copyInto(path, filepath.Join(dst, rel))
+	})
 }
 
 func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request, file string) {
@@ -292,46 +377,63 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request, fil
 		return
 	}
 
-	target := filepath.Join(dsCfg.Path, name+".qcow2")
-	// A disk file may exist without a VM record. It is not ours to overwrite.
-	if _, err := os.Stat(target); err == nil {
-		s.failf(w, http.StatusConflict, "invalid_state", "файл %s уже существует", target)
-		return
-	} else if !errors.Is(err, os.ErrNotExist) {
-		s.fail(w, err)
-		return
-	}
+	// Each target file is checked and published inside the loop below: a disk
+	// may exist without a VM record, and it is not ours to overwrite.
 
 	task := s.startTask(r, "backup.restore", file)
 
-	// Unpack next to the target and publish it atomically: a restore that fails
-	// halfway must leave the datastore exactly as it was.
-	tmp, err := os.CreateTemp(dsCfg.Path, ".restore-*.partial")
+	// Unpack into a scratch directory inside the datastore, then publish every
+	// disk atomically. A restore that fails halfway must leave the datastore
+	// exactly as it was.
+	tmpDir, err := os.MkdirTemp(dsCfg.Path, ".restore-*")
 	if err != nil {
 		s.finishTask(task, err)
 		s.fail(w, err)
 		return
 	}
-	tmpName := tmp.Name()
-	_ = tmp.Close()
-	defer os.Remove(tmpName)
+	defer os.RemoveAll(tmpDir)
 
-	meta, err := backup.Extract(r.Context(), filepath.Join(s.backupDir(), file), tmpName)
+	payload, err := backup.Extract(r.Context(), filepath.Join(s.backupDir(), file), tmpDir)
 	if err != nil {
 		s.finishTask(task, err)
 		s.fail(w, err)
 		return
 	}
+	meta := payload.Meta
 
-	if err := publishNoClobber(tmpName, target); err != nil {
-		s.finishTask(task, err)
-		if errors.Is(err, os.ErrExist) {
-			s.failf(w, http.StatusConflict, "invalid_state", "файл %s уже существует", target)
+	var published []string
+	cleanup := func() {
+		for _, p := range published {
+			_ = os.Remove(p)
+		}
+	}
+	targets := make([]string, 0, len(payload.Disks))
+	for i, extracted := range payload.Disks {
+		fileName := name + ".qcow2"
+		if i > 0 {
+			fileName = fmt.Sprintf("%s-data%d.qcow2", name, i)
+		}
+		dst := filepath.Join(dsCfg.Path, fileName)
+		if _, err := os.Stat(dst); err == nil {
+			cleanup()
+			s.finishTask(task, os.ErrExist)
+			s.failf(w, http.StatusConflict, "invalid_state", "файл %s уже существует", dst)
 			return
 		}
-		s.fail(w, err)
-		return
+		if err := publishNoClobber(extracted, dst); err != nil {
+			cleanup()
+			s.finishTask(task, err)
+			if errors.Is(err, os.ErrExist) {
+				s.failf(w, http.StatusConflict, "invalid_state", "файл %s уже существует", dst)
+				return
+			}
+			s.fail(w, err)
+			return
+		}
+		published = append(published, dst)
+		targets = append(targets, dst)
 	}
+	target := targets[0]
 
 	network := req.Network
 	if network == "" {
@@ -341,7 +443,7 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request, fil
 		network = "default"
 	}
 
-	d, err := s.hv.DefineExisting(r.Context(), virt.Spec{
+	spec := virt.Spec{
 		Name:       name,
 		MemoryMiB:  meta.MemoryMiB,
 		VCPUs:      meta.VCPUs,
@@ -354,14 +456,55 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request, fil
 		PinCPUs:    meta.PinCPUs,
 		HugePages:  meta.HugePages,
 		NUMANode:   meta.NUMANode,
-	})
+	}
+	// Additional disks and network cards come back exactly as they were.
+	for i, path := range targets {
+		if i == 0 {
+			continue
+		}
+		spec.ExtraDisks = append(spec.ExtraDisks, virt.Disk{
+			Target: fmt.Sprintf("vd%c", 'b'+i-1),
+			Path:   path,
+			Format: "qcow2",
+		})
+	}
+	for i, nic := range meta.NICs {
+		if i == 0 {
+			// The primary card is described by Network/Bridge/MAC above.
+			if spec.MAC == "" {
+				spec.MAC = nic.MAC
+			}
+			continue
+		}
+		spec.ExtraInterfaces = append(spec.ExtraInterfaces, virt.Interface{
+			Network: nic.Network,
+			Bridge:  nic.Bridge,
+			MAC:     nic.MAC,
+			Model:   "virtio",
+		})
+	}
+
+	d, err := s.hv.DefineExisting(r.Context(), spec)
 	if err != nil {
-		// target was created by us on the line above, so removing it is safe and
-		// puts the host back exactly where it started.
-		_ = os.Remove(target)
+		cleanup()
 		s.finishTask(task, err)
 		s.fail(w, err)
 		return
+	}
+
+	// UEFI variables and TPM state are restored best-effort: their directories
+	// belong to root, so without privileges the machine still works but starts
+	// with a fresh NVRAM. Say so instead of hiding it.
+	var warnings []string
+	if payload.NVRAM != "" {
+		if err := copyInto(payload.NVRAM, libvirtNVRAMPath(name)); err != nil {
+			warnings = append(warnings, "NVRAM не восстановлен: "+err.Error())
+		}
+	}
+	if payload.TPMDir != "" {
+		if err := copyDirInto(payload.TPMDir, libvirtTPMDir(d.UUID)); err != nil {
+			warnings = append(warnings, "состояние vTPM не восстановлено: "+err.Error())
+		}
 	}
 
 	record := store.VM{
@@ -387,5 +530,13 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request, fil
 		return
 	}
 	s.finishTask(task, nil)
-	writeJSON(w, http.StatusCreated, mergeView(record, &d))
+	view := mergeView(record, &d)
+	if len(warnings) > 0 {
+		writeJSON(w, http.StatusCreated, map[string]interface{}{
+			"vm":       view,
+			"warnings": warnings,
+		})
+		return
+	}
+	writeJSON(w, http.StatusCreated, view)
 }

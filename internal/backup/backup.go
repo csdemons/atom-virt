@@ -9,6 +9,7 @@ package backup
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -22,7 +23,10 @@ import (
 
 const (
 	metaName = "meta.json"
-	diskName = "disk.qcow2"
+	// diskName is the old single-disk name; archives still containing it are
+	// read as a one-disk backup.
+	diskName  = "disk.qcow2"
+	nvramName = "nvram.fd"
 
 	// stampLayout is fixed width, which is what lets List recover the VM name
 	// from the file name without opening every archive. Microseconds keep two
@@ -32,6 +36,13 @@ const (
 )
 
 // Meta is what travels with the disk.
+// NIC is one network card as it was on the source machine.
+type NIC struct {
+	Network string `json:"network,omitempty"`
+	Bridge  string `json:"bridge,omitempty"`
+	MAC     string `json:"mac,omitempty"`
+}
+
 type Meta struct {
 	Name        string `json:"name"`
 	Template    string `json:"template,omitempty"`
@@ -42,12 +53,21 @@ type Meta struct {
 	DiskFormat  string `json:"disk_format"`
 	// Firmware settings have to travel with the archive: restoring a UEFI
 	// machine as BIOS produces a disk that cannot boot.
-	Firmware   string    `json:"firmware,omitempty"`
-	SecureBoot bool      `json:"secure_boot,omitempty"`
-	TPM        bool      `json:"tpm,omitempty"`
-	PinCPUs    string    `json:"pin_cpus,omitempty"`
-	HugePages  bool      `json:"hugepages,omitempty"`
-	NUMANode   string    `json:"numa_node,omitempty"`
+	Firmware   string `json:"firmware,omitempty"`
+	SecureBoot bool   `json:"secure_boot,omitempty"`
+	TPM        bool   `json:"tpm,omitempty"`
+	PinCPUs    string `json:"pin_cpus,omitempty"`
+	HugePages  bool   `json:"hugepages,omitempty"`
+	NUMANode   string `json:"numa_node,omitempty"`
+	// Disks lists the archive members in boot order; NICs is the full set of
+	// cards, so a restore brings back the network topology, not just one card.
+	Disks []string `json:"disks,omitempty"`
+	NICs  []NIC    `json:"nics,omitempty"`
+	// NVRAM and TPMState say whether the archive carries those files. They are
+	// captured best-effort: the control plane may not be allowed to read them.
+	NVRAM      bool      `json:"nvram,omitempty"`
+	TPMState   bool      `json:"tpm_state,omitempty"`
+	Warnings   []string  `json:"warnings,omitempty"`
 	SourceHost string    `json:"source_host,omitempty"`
 	Actor      string    `json:"actor,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
@@ -111,28 +131,86 @@ type Runner interface {
 	Run(ctx context.Context, name string, args ...string) ([]byte, error)
 }
 
-// Create writes a backup of srcDisk into destDir and returns its description.
-func Create(ctx context.Context, run Runner, qemuImg, srcDisk, destDir string, meta Meta, now time.Time) (Archive, error) {
-	if _, err := os.Stat(srcDisk); err != nil {
-		return Archive{}, fmt.Errorf("disk %s: %w", srcDisk, err)
+// Source is what goes into the archive. Disks are copied in the given order;
+// NVRAM is the UEFI variable store and TPMDir the swtpm state directory, both
+// optional and both only readable when the control plane runs with privileges.
+type Source struct {
+	Disks  []string
+	NVRAM  string
+	TPMDir string
+}
+
+// Payload is what comes out of an archive into a working directory.
+type Payload struct {
+	Meta   Meta
+	Disks  []string // extracted disk paths, in boot order
+	NVRAM  string   // extracted variable store, empty when absent
+	TPMDir string   // extracted swtpm state, empty when absent
+}
+
+// Create writes a backup of src into destDir and returns its description.
+func Create(ctx context.Context, run Runner, qemuImg string, src Source, destDir string, meta Meta, now time.Time) (Archive, error) {
+	if meta.Name == "" {
+		return Archive{}, fmt.Errorf("vm name is required")
+	}
+	if len(src.Disks) == 0 {
+		return Archive{}, fmt.Errorf("no disks to back up")
+	}
+	for _, disk := range src.Disks {
+		if _, err := os.Stat(disk); err != nil {
+			return Archive{}, fmt.Errorf("disk %s: %w", disk, err)
+		}
 	}
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
 		return Archive{}, fmt.Errorf("create %s: %w", destDir, err)
 	}
 
-	// A temporary flattened copy: qemu-img refuses to write over an existing
-	// file, so the name is reserved and removed first.
-	tmpFile, err := os.CreateTemp(destDir, "disk-*.qcow2")
-	if err != nil {
-		return Archive{}, fmt.Errorf("temp file: %w", err)
-	}
-	tmp := tmpFile.Name()
-	tmpFile.Close()
-	os.Remove(tmp)
-	defer os.Remove(tmp)
+	// Every disk is flattened into a temporary compressed qcow2 first: the
+	// archive must be self-contained, with no backing chain behind it.
+	var entries []archiveEntry
+	var temp []string
+	defer func() {
+		for _, p := range temp {
+			os.RemoveAll(p)
+		}
+	}()
 
-	if out, err := run.Run(ctx, qemuImg, "convert", "-c", "-O", "qcow2", srcDisk, tmp); err != nil {
-		return Archive{}, fmt.Errorf("copy disk: %v: %s", err, strings.TrimSpace(string(out)))
+	for i, disk := range src.Disks {
+		tmpFile, err := os.CreateTemp(destDir, "disk-*.qcow2")
+		if err != nil {
+			return Archive{}, fmt.Errorf("temp file: %w", err)
+		}
+		tmp := tmpFile.Name()
+		tmpFile.Close()
+		os.Remove(tmp)
+		temp = append(temp, tmp)
+
+		if out, err := run.Run(ctx, qemuImg, "convert", "-c", "-O", "qcow2", disk, tmp); err != nil {
+			return Archive{}, fmt.Errorf("copy disk %s: %v: %s", disk, err, strings.TrimSpace(string(out)))
+		}
+		entries = append(entries, archiveEntry{
+			Name: fmt.Sprintf("disk-%d.qcow2", i),
+			Path: tmp,
+		})
+		meta.Disks = append(meta.Disks, fmt.Sprintf("disk-%d.qcow2", i))
+	}
+
+	if src.NVRAM != "" {
+		if _, err := os.Stat(src.NVRAM); err == nil {
+			entries = append(entries, archiveEntry{Name: nvramName, Path: src.NVRAM})
+			meta.NVRAM = true
+		} else {
+			meta.Warnings = append(meta.Warnings, "UEFI NVRAM не прочитан: "+err.Error())
+		}
+	}
+	if src.TPMDir != "" {
+		files, err := dirEntries(src.TPMDir)
+		if err != nil {
+			meta.Warnings = append(meta.Warnings, "состояние vTPM не прочитано: "+err.Error())
+		} else {
+			entries = append(entries, files...)
+			meta.TPMState = true
+		}
 	}
 
 	meta.CreatedAt = now.UTC()
@@ -141,12 +219,9 @@ func Create(ctx context.Context, run Runner, qemuImg, srcDisk, destDir string, m
 		return Archive{}, fmt.Errorf("encode meta: %w", err)
 	}
 
-	if meta.Name == "" {
-		return Archive{}, fmt.Errorf("vm name is required")
-	}
 	file := fmt.Sprintf("%s-%s.tar", meta.Name, now.UTC().Format(stampLayout))
 	path := filepath.Join(destDir, file)
-	if err := writeTar(path, raw, tmp); err != nil {
+	if err := writeArchive(path, raw, entries); err != nil {
 		return Archive{}, err
 	}
 
@@ -157,7 +232,32 @@ func Create(ctx context.Context, run Runner, qemuImg, srcDisk, destDir string, m
 	return Archive{File: file, VM: meta.Name, Size: info.Size(), Created: meta.CreatedAt}, nil
 }
 
-func writeTar(path string, meta []byte, diskPath string) error {
+type archiveEntry struct {
+	Name string
+	Path string
+}
+
+// dirEntries lists files under dir with the "tpm/" prefix inside the archive.
+func dirEntries(dir string) ([]archiveEntry, error) {
+	var out []archiveEntry
+	err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		out = append(out, archiveEntry{Name: "tpm/" + filepath.ToSlash(rel), Path: path})
+		return nil
+	})
+	return out, err
+}
+
+func writeArchive(path string, meta []byte, entries []archiveEntry) error {
 	f, err := os.Create(path)
 	if err != nil {
 		return fmt.Errorf("create %s: %w", path, err)
@@ -167,38 +267,38 @@ func writeTar(path string, meta []byte, diskPath string) error {
 	tw := tar.NewWriter(f)
 	defer tw.Close()
 
+	if err := writeTarFile(tw, metaName, bytes.NewReader(meta), int64(len(meta)), 0o644); err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		info, err := os.Stat(entry.Path)
+		if err != nil {
+			return fmt.Errorf("stat %s: %w", entry.Path, err)
+		}
+		src, err := os.Open(entry.Path)
+		if err != nil {
+			return fmt.Errorf("open %s: %w", entry.Path, err)
+		}
+		err = writeTarFile(tw, entry.Name, src, info.Size(), 0o644)
+		src.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeTarFile(tw *tar.Writer, name string, r io.Reader, size int64, mode int64) error {
 	if err := tw.WriteHeader(&tar.Header{
-		Name:    metaName,
-		Mode:    0o644,
-		Size:    int64(len(meta)),
+		Name:    name,
+		Mode:    mode,
+		Size:    size,
 		ModTime: time.Now(),
 	}); err != nil {
-		return fmt.Errorf("write meta header: %w", err)
+		return fmt.Errorf("write %s header: %w", name, err)
 	}
-	if _, err := tw.Write(meta); err != nil {
-		return fmt.Errorf("write meta: %w", err)
-	}
-
-	disk, err := os.Open(diskPath)
-	if err != nil {
-		return fmt.Errorf("open disk: %w", err)
-	}
-	defer disk.Close()
-
-	info, err := disk.Stat()
-	if err != nil {
-		return fmt.Errorf("stat disk: %w", err)
-	}
-	if err := tw.WriteHeader(&tar.Header{
-		Name:    diskName,
-		Mode:    0o644,
-		Size:    info.Size(),
-		ModTime: time.Now(),
-	}); err != nil {
-		return fmt.Errorf("write disk header: %w", err)
-	}
-	if _, err := io.Copy(tw, disk); err != nil {
-		return fmt.Errorf("write disk: %w", err)
+	if _, err := io.Copy(tw, r); err != nil {
+		return fmt.Errorf("write %s: %w", name, err)
 	}
 	return nil
 }
@@ -252,70 +352,122 @@ func stampFromFile(name string) string {
 	return base[len(base)-stampLen:]
 }
 
-// Extract writes the disk from an archive to targetDisk and returns its meta.
-func Extract(ctx context.Context, archivePath, targetDisk string) (Meta, error) {
-	var meta Meta
+// Extract unpacks an archive into dir and returns what it found.
+//
+// Only the names this package writes are accepted: honouring arbitrary tar
+// entries is how a backup becomes a path traversal bug.
+func Extract(ctx context.Context, archivePath, dir string) (Payload, error) {
+	var payload Payload
 
 	f, err := os.Open(archivePath)
 	if err != nil {
-		return meta, fmt.Errorf("open archive: %w", err)
+		return payload, fmt.Errorf("open archive: %w", err)
 	}
 	defer f.Close()
 
-	if err := os.MkdirAll(filepath.Dir(targetDisk), 0o755); err != nil {
-		return meta, fmt.Errorf("create %s: %w", filepath.Dir(targetDisk), err)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return payload, fmt.Errorf("create %s: %w", dir, err)
 	}
 
 	tr := tar.NewReader(f)
-	sawDisk := false
 	for {
 		header, err := tr.Next()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return meta, fmt.Errorf("read archive: %w", err)
+			return payload, fmt.Errorf("read archive: %w", err)
 		}
-		switch header.Name {
-		case metaName:
-			if err := json.NewDecoder(io.LimitReader(tr, 1<<20)).Decode(&meta); err != nil {
-				return meta, fmt.Errorf("decode meta: %w", err)
+
+		switch {
+		case header.Name == metaName:
+			if err := json.NewDecoder(io.LimitReader(tr, 1<<20)).Decode(&payload.Meta); err != nil {
+				return payload, fmt.Errorf("decode meta: %w", err)
 			}
-		case diskName:
-			out, err := os.Create(targetDisk)
-			if err != nil {
-				return meta, fmt.Errorf("create %s: %w", targetDisk, err)
+		case header.Name == diskName || strings.HasPrefix(header.Name, "disk-"):
+			// disk.qcow2 is the old single-disk layout; keep reading it.
+			out := filepath.Join(dir, filepath.Base(header.Name))
+			if err := writeFile(out, tr, header.Size); err != nil {
+				return payload, err
 			}
-			if _, err := io.Copy(out, tr); err != nil {
-				out.Close()
-				os.Remove(targetDisk)
-				return meta, fmt.Errorf("extract disk: %w", err)
+			payload.Disks = append(payload.Disks, out)
+		case header.Name == nvramName:
+			out := filepath.Join(dir, nvramName)
+			if err := writeFile(out, tr, header.Size); err != nil {
+				return payload, err
 			}
-			if err := out.Close(); err != nil {
-				os.Remove(targetDisk)
-				return meta, fmt.Errorf("close %s: %w", targetDisk, err)
+			payload.NVRAM = out
+		case strings.HasPrefix(header.Name, "tpm/"):
+			// The name is validated against the fixed prefix, so a crafted
+			// archive cannot escape the directory.
+			rel := strings.TrimPrefix(header.Name, "tpm/")
+			if rel == "" || strings.Contains(rel, "..") {
+				continue
 			}
-			sawDisk = true
-		default:
-			// Anything else is ignored on purpose: an archive is a fixed
-			// format, and honouring arbitrary entries is how tar becomes a
-			// path traversal bug.
+			out := filepath.Join(dir, "tpm", filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
+				return payload, err
+			}
+			if err := writeFile(out, tr, header.Size); err != nil {
+				return payload, err
+			}
+			payload.TPMDir = filepath.Join(dir, "tpm")
 		}
 	}
-	if !sawDisk {
-		os.Remove(targetDisk)
-		return meta, fmt.Errorf("archive has no %s", diskName)
+
+	if len(payload.Disks) == 0 {
+		return payload, fmt.Errorf("archive has no disk images")
 	}
-	if meta.MemoryMiB == 0 {
-		meta.MemoryMiB = 1024
+	sort.Strings(payload.Disks) // disk-10 before disk-2 by name, order fixed below
+	payload.Disks = orderDisks(payload.Disks)
+
+	if payload.Meta.MemoryMiB == 0 {
+		payload.Meta.MemoryMiB = 1024
 	}
-	if meta.VCPUs == 0 {
-		meta.VCPUs = 1
+	if payload.Meta.VCPUs == 0 {
+		payload.Meta.VCPUs = 1
 	}
-	if meta.DiskFormat == "" {
-		meta.DiskFormat = "qcow2"
+	if payload.Meta.DiskFormat == "" {
+		payload.Meta.DiskFormat = "qcow2"
 	}
-	return meta, nil
+	return payload, nil
+}
+
+// orderDisks sorts disk-N.qcow2 by N, not by string.
+func orderDisks(paths []string) []string {
+	sort.Slice(paths, func(i, j int) bool {
+		return diskIndex(paths[i]) < diskIndex(paths[j])
+	})
+	return paths
+}
+
+func diskIndex(path string) int {
+	base := filepath.Base(path)
+	if base == diskName {
+		return 0
+	}
+	var n int
+	if _, err := fmt.Sscanf(base, "disk-%d.qcow2", &n); err != nil {
+		return 1 << 20
+	}
+	return n
+}
+
+func writeFile(path string, r io.Reader, size int64) error {
+	out, err := os.Create(path)
+	if err != nil {
+		return fmt.Errorf("create %s: %w", path, err)
+	}
+	if _, err := io.Copy(out, r); err != nil {
+		out.Close()
+		os.Remove(path)
+		return fmt.Errorf("extract %s: %w", path, err)
+	}
+	if err := out.Close(); err != nil {
+		os.Remove(path)
+		return fmt.Errorf("close %s: %w", path, err)
+	}
+	return nil
 }
 
 // Delete removes one archive.

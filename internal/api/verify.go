@@ -39,12 +39,13 @@ func (s *Server) verifyArchive(ctx context.Context, file string) (backup.Verific
 	}
 	defer os.RemoveAll(tmpDir)
 
-	disk := filepath.Join(tmpDir, "disk.qcow2")
-	meta, err := backup.Extract(ctx, src, disk)
+	payload, err := backup.Extract(ctx, src, tmpDir)
 	if err != nil {
 		result.Message = "распаковка: " + err.Error()
 		return result, nil
 	}
+	meta := payload.Meta
+	disk := payload.Disks[0]
 
 	// Structural check: qemu-img reads the whole image and reports corruption.
 	if out, err := s.backupRun.Run(ctx, qemuImgPath(), "check", disk); err != nil {

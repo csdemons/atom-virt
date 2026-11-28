@@ -1898,6 +1898,51 @@ func TestResizeDisk(t *testing.T) {
 	}
 }
 
+// TestBackupKeepsAllDisksAndNICs covers the archive shape: every disk and every
+// network card, not just the first of each.
+func TestBackupKeepsAllDisksAndNICs(t *testing.T) {
+	h := newHarness(t, "")
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "multi-vm", "template": "debian-12",
+	}); code != http.StatusCreated {
+		t.Fatalf("create: want 201, got %d", code)
+	}
+	if code, body := h.do(t, http.MethodPut, "/api/v1/vms/multi-vm", map[string]interface{}{
+		"extra_disks":      []map[string]interface{}{{"size_gib": 2}},
+		"extra_interfaces": []map[string]interface{}{{"network": "default"}},
+	}); code != http.StatusOK {
+		t.Fatalf("add devices: want 200, got %d (%v)", code, body)
+	}
+
+	code, archive := h.do(t, http.MethodPost, "/api/v1/vms/multi-vm/backup", nil)
+	if code != http.StatusCreated {
+		t.Fatalf("backup: want 201, got %d", code)
+	}
+	file, _ := archive["file"].(string)
+
+	code, restored := h.do(t, http.MethodPost, "/api/v1/backups/"+file+"/restore", map[string]interface{}{
+		"name": "multi-copy",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("restore: want 201, got %d (%v)", code, restored)
+	}
+	view := restored
+	if inner, ok := restored["vm"].(map[string]interface{}); ok {
+		view = inner
+	}
+	if disks, _ := view["disks"].([]interface{}); len(disks) != 2 {
+		t.Fatalf("both disks must come back, got %v", view["disks"])
+	}
+	if nics, _ := view["interfaces"].([]interface{}); len(nics) != 2 {
+		t.Fatalf("both network cards must come back, got %v", view["interfaces"])
+	}
+	for _, name := range []string{"multi-copy.qcow2", "multi-copy-data1.qcow2"} {
+		if _, err := os.Stat(filepath.Join(h.dir, "disks", name)); err != nil {
+			t.Fatalf("%s is missing: %v", name, err)
+		}
+	}
+}
+
 func TestTemplateISO(t *testing.T) {
 	h := newHarness(t, "")
 

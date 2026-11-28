@@ -406,6 +406,11 @@ type Backend interface {
 	// hardware of a running guest is hotplug, which is a separate promise.
 	Update(ctx context.Context, spec Spec) (Domain, error)
 
+	// SetAutostart turns libvirt's own autostart flag on or off. Atom Virt keeps
+	// it off for machines it manages, because the ordered boot sequence lives in
+	// the panel; leaving both on would start a machine twice.
+	SetAutostart(ctx context.Context, name string, on bool) error
+
 	// Start boots a defined domain.
 	Start(ctx context.Context, name string) error
 

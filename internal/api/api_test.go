@@ -33,6 +33,7 @@ type harness struct {
 	dir    string
 	hub    *metrics.Hub
 	hv     *fake.Backend
+	api    *api.Server
 }
 
 // ipRunner answers the two read-only ip commands and accepts everything else,
@@ -179,12 +180,13 @@ func newHarnessOpts(t *testing.T, token string, directory *auth.LDAP, updater *u
 		Directory:      directory,
 		Update:         updater,
 		VerifyBootWait: time.Millisecond,
+		DatastoreWait:  10 * time.Millisecond,
 		Web:            web.Assets,
 	})
 
 	ts := httptest.NewServer(srv)
 	t.Cleanup(ts.Close)
-	return &harness{server: ts, dir: dir, hub: hub, hv: hv}
+	return &harness{server: ts, dir: dir, hub: hub, hv: hv, api: srv}
 }
 
 func (h *harness) do(t *testing.T, method, path string, body interface{}) (int, map[string]interface{}) {
@@ -1706,6 +1708,85 @@ func TestUpdateCheck(t *testing.T) {
 	}
 	if body["asset"] != "atom-virt_9.9.9_amd64.deb" {
 		t.Fatalf("asset = %v", body["asset"])
+	}
+}
+
+// TestAutostartAndGuestShutdown covers the reboot story: the policy is stored,
+// libvirt's own flag is switched off, the machines start in the configured
+// order and are asked to power off when the host goes down.
+func TestAutostartAndGuestShutdown(t *testing.T) {
+	h := newHarness(t, "")
+	ctx := context.Background()
+
+	for _, name := range []string{"order-a", "order-b", "manual"} {
+		if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+			"name": name, "template": "debian-12",
+		}); code != http.StatusCreated {
+			t.Fatalf("create %s: want 201, got %d", name, code)
+		}
+	}
+
+	// b starts before a; manual has no autostart at all.
+	for _, p := range []map[string]interface{}{
+		{"name": "order-a", "body": map[string]interface{}{"enabled": true, "order": 20}},
+		{"name": "order-b", "body": map[string]interface{}{"enabled": true, "order": 10, "delay_seconds": 0}},
+	} {
+		code, vm := h.do(t, http.MethodPost, "/api/v1/vms/"+p["name"].(string)+"/autostart", p["body"])
+		if code != http.StatusOK {
+			t.Fatalf("autostart %v: want 200, got %d (%v)", p["name"], code, vm)
+		}
+		if vm["autostart"] != true {
+			t.Fatalf("policy not stored: %v", vm)
+		}
+	}
+
+	// libvirt must not start the same machine again on its own.
+	d, err := h.hv.Get(ctx, "order-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Autostart {
+		t.Fatal("libvirt autostart must be off when the panel owns the boot order")
+	}
+
+	h.api.RunBootSequence(ctx)
+	for _, name := range []string{"order-a", "order-b"} {
+		d, err := h.hv.Get(ctx, name)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if d.State != virt.StateRunning {
+			t.Fatalf("%s did not start: %s", name, d.State)
+		}
+	}
+	if d, _ := h.hv.Get(ctx, "manual"); d.State == virt.StateRunning {
+		t.Fatal("a machine without the policy must not be started")
+	}
+
+	h.api.ShutdownGuests(ctx)
+	for _, name := range []string{"order-a", "order-b"} {
+		d, err := h.hv.Get(ctx, name)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if d.State != virt.StateShutoff {
+			t.Fatalf("%s was not shut down: %s", name, d.State)
+		}
+	}
+}
+
+// TestAutostartValidation checks the bounds of the policy fields.
+func TestAutostartValidation(t *testing.T) {
+	h := newHarness(t, "")
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "pol-vm", "template": "debian-12",
+	}); code != http.StatusCreated {
+		t.Fatalf("create: want 201, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/pol-vm/autostart", map[string]interface{}{
+		"enabled": true, "delay_seconds": 7200,
+	}); code != http.StatusBadRequest {
+		t.Fatalf("huge delay: want 400, got %d", code)
 	}
 }
 

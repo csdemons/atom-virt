@@ -43,6 +43,14 @@ type VM struct {
 	DiskFormat  string    `json:"disk_format"`
 	ClonedFrom  string    `json:"cloned_from,omitempty"`
 	CreatedAt   time.Time `json:"created_at"`
+
+	// Boot policy. Atom Virt runs the start sequence itself instead of relying
+	// on libvirt's autostart: libvirt starts every flagged domain in parallel,
+	// which is exactly what an ordered boot must not do. StartOrder is ascending,
+	// StartDelaySeconds is how long to wait after this machine before the next.
+	Autostart         bool `json:"autostart,omitempty"`
+	StartOrder        int  `json:"start_order,omitempty"`
+	StartDelaySeconds int  `json:"start_delay_seconds,omitempty"`
 }
 
 // Template is a base image plus the defaults for VMs created from it.

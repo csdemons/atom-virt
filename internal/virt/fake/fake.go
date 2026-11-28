@@ -133,6 +133,20 @@ func (b *Backend) Create(ctx context.Context, spec virt.Spec) (virt.Domain, erro
 }
 
 // DefineExisting implements virt.Backend.
+// SetAutostart records the libvirt flag. The fake keeps it so a test can prove
+// the panel switched it off when it took over the boot sequence.
+func (b *Backend) SetAutostart(ctx context.Context, name string, on bool) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	d, ok := b.domains[name]
+	if !ok {
+		return fmt.Errorf("%w: %s", virt.ErrNotFound, name)
+	}
+	d.Autostart = on
+	return nil
+}
+
 // Update redefines a shut-off machine. The fake keeps the same fields the real
 // XML renderer would, so the API behaves identically on both backends.
 func (b *Backend) Update(ctx context.Context, spec virt.Spec) (virt.Domain, error) {

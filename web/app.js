@@ -1330,6 +1330,9 @@ function openEditVM(vm) {
   form.elements["iso"].value = vm.iso || "";
   form.elements["disk_gib"].value = "";
   form.elements["nic"].value = "";
+  form.elements["autostart"].checked = !!vm.autostart;
+  form.elements["start_order"].value = vm.start_order || 0;
+  form.elements["start_delay"].value = vm.start_delay_seconds || 0;
   form.classList.remove("hidden");
   form.scrollIntoView({ behavior: "smooth", block: "center" });
 }
@@ -1397,6 +1400,16 @@ function bindForms() {
     };
     try {
       await api("/vms/" + encodeURIComponent(vm.name), { method: "PUT", body: JSON.stringify(payload) });
+      // Boot policy is a separate call: it is not hardware, and it does not
+      // require the machine to be stopped.
+      await api("/vms/" + encodeURIComponent(vm.name) + "/autostart", {
+        method: "POST",
+        body: JSON.stringify({
+          enabled: f["autostart"].checked,
+          order: Number(f["start_order"].value) || 0,
+          delay_seconds: Number(f["start_delay"].value) || 0,
+        }),
+      });
       toast("конфигурация обновлена: " + vm.name);
       editVM.reset();
       editVM.classList.add("hidden");

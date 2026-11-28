@@ -52,6 +52,7 @@ func main() {
 		updateRepo  = flag.String("update-repo", "csdemons/atom-virt", "GitHub repository to check for releases")
 		updateCheck = flag.Bool("update-check", false, "print whether a newer release exists and exit")
 		updateApply = flag.Bool("update", false, "install the newest release and exit (needs root)")
+		stopGuests  = flag.Bool("stop-guests", true, "on shutdown, ask running guests to power off")
 
 		ldapURL     = flag.String("ldap-url", "", "LDAP/ALD URL, e.g. ldaps://dc1.example.ru:636; empty disables directory login")
 		ldapBase    = flag.String("ldap-base", "", "base DN for the user search, e.g. dc=example,dc=ru")
@@ -186,6 +187,12 @@ func main() {
 	defer stopScheduler()
 	go handler.RunBackupSchedules(schedCtx)
 
+	// Ordered autostart: the panel runs the sequence itself so that a database
+	// comes up before the application server that needs it.
+	bootCtx, stopBoot := context.WithCancel(context.Background())
+	defer stopBoot()
+	go handler.RunBootSequence(bootCtx)
+
 	if *token == "" && !isLoopback(*listenAddr) && handler.AuthEnabled() {
 		log.Printf("WARNING: API доступен не только с localhost; вход по паролю и токену включён")
 	}
@@ -205,6 +212,14 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(ctx)
+
+		// A host shutdown should not be a power cut for the guests: ask each one
+		// to power off and give them the configured grace period.
+		if *stopGuests {
+			gctx, gcancel := context.WithTimeout(context.Background(), *shutdownTO+30*time.Second)
+			defer gcancel()
+			handler.ShutdownGuests(gctx)
+		}
 	}()
 
 	useTLS := *tlsCert != "" || *tlsKey != ""

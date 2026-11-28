@@ -23,6 +23,9 @@ ExecStart=/usr/local/bin/atom-virt \
     -libvirt-uri qemu:///system
 Restart=on-failure
 RestartSec=5
+# Guests are asked to power off before the service exits; the stop timeout must
+# be longer than -shutdown-timeout plus the grace period we give them.
+TimeoutStopSec=180
 
 # The control plane only writes its own data directory. Images are opened by
 # qemu, which runs under libvirtd's own confinement, not here.

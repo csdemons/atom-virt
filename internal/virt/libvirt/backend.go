@@ -166,6 +166,27 @@ func (b *Backend) Create(ctx context.Context, spec virt.Spec) (virt.Domain, erro
 }
 
 // DefineExisting implements virt.Backend.
+// SetAutostart turns libvirt's own autostart flag on or off.
+func (b *Backend) SetAutostart(ctx context.Context, name string, on bool) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	dom, err := b.lookup(name)
+	if err != nil {
+		return err
+	}
+	defer dom.Free()
+
+	flag := int32(0)
+	if on {
+		flag = 1
+	}
+	if err := dom.SetAutostart(flag); err != nil {
+		return fmt.Errorf("set autostart %s: %w", name, err)
+	}
+	return nil
+}
+
 // Update redefines a shut-off machine from its full spec.
 func (b *Backend) Update(ctx context.Context, spec virt.Spec) (virt.Domain, error) {
 	if !virt.NamePattern.MatchString(spec.Name) {
@@ -173,27 +194,30 @@ func (b *Backend) Update(ctx context.Context, spec virt.Spec) (virt.Domain, erro
 	}
 
 	b.mu.Lock()
-	defer b.mu.Unlock()
 
 	conn, err := b.connect()
 	if err != nil {
+		b.mu.Unlock()
 		return virt.Domain{}, err
 	}
 
 	dom, err := conn.LookupDomainByName(spec.Name)
 	if err != nil {
+		b.mu.Unlock()
 		if errors.Is(err, lv.ERR_NO_DOMAIN) {
 			return virt.Domain{}, fmt.Errorf("%w: %s", virt.ErrNotFound, spec.Name)
 		}
 		return virt.Domain{}, fmt.Errorf("lookup %s: %w", spec.Name, err)
 	}
-	defer dom.Free()
 
 	st, _, err := dom.GetState()
+	dom.Free()
 	if err != nil {
+		b.mu.Unlock()
 		return virt.Domain{}, fmt.Errorf("state %s: %w", spec.Name, err)
 	}
 	if st != lv.DOMAIN_SHUTOFF {
+		b.mu.Unlock()
 		return virt.Domain{}, fmt.Errorf("%w: machine must be shut off", virt.ErrInvalidState)
 	}
 
@@ -202,9 +226,13 @@ func (b *Backend) Update(ctx context.Context, spec virt.Spec) (virt.Domain, erro
 	// already knows how to build it.
 	defined, err := conn.DomainDefineXML(buildDomainXML(spec))
 	if err != nil {
+		b.mu.Unlock()
 		return virt.Domain{}, fmt.Errorf("redefine domain: %w", err)
 	}
 	defined.Free()
+	b.mu.Unlock()
+
+	// Get locks the mutex itself, so it must be called after unlocking.
 	return b.Get(ctx, spec.Name)
 }
 

@@ -29,8 +29,9 @@ type vmView struct {
 	ISO        string           `json:"iso,omitempty"`
 	IP         string           `json:"ip,omitempty"`
 	Console    *virt.Console    `json:"console,omitempty"`
-	Autostart  bool             `json:"autostart"`
-	Managed    bool             `json:"managed"`
+	// Autostart comes from store.VM (the panel's boot policy), not from here:
+	// redefining the field would shadow it and always report false.
+	Managed bool `json:"managed"`
 }
 
 func mergeView(meta store.VM, d *virt.Domain) vmView {
@@ -50,7 +51,9 @@ func mergeView(meta store.VM, d *virt.Domain) vmView {
 	v.HugePages = d.HugePages
 	v.NUMANode = d.NUMANode
 	v.Console = d.Console
-	v.Autostart = d.Autostart
+	// Autostart is deliberately NOT taken from the domain: the panel owns the
+	// boot policy and keeps libvirt's own flag off, so the stored value is the
+	// true one.
 	return v
 }
 
@@ -142,6 +145,8 @@ func (s *Server) routeVMs(w http.ResponseWriter, r *http.Request, seg []string) 
 				return
 			}
 			s.handleBackupVM(w, r, name)
+		case "autostart":
+			s.handleVMAutostart(w, r, name)
 		case "console":
 			if r.Method != http.MethodGet {
 				methodNotAllowed(w, "GET")

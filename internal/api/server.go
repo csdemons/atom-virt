@@ -52,6 +52,9 @@ type Deps struct {
 	Backup     backup.Runner
 	Directory  *auth.LDAP
 	Update     *update.Client
+	// DatastoreWait is how long the boot sequence waits for a datastore; zero
+	// keeps the default of two minutes.
+	DatastoreWait time.Duration
 	// VerifyBootWait shortens the restore test in tests; zero keeps the default.
 	VerifyBootWait time.Duration
 	Web            fs.FS
@@ -59,17 +62,18 @@ type Deps struct {
 
 // Server serves the UI, the REST API and Prometheus metrics.
 type Server struct {
-	cfg          Config
-	hv           virt.Backend
-	st           *store.Store
-	hub          *metrics.Hub
-	ds           *storage.Manager
-	net          *netcfg.Manager
-	backupRun    backup.Runner
-	directory    *auth.LDAP
-	updater      *update.Client
-	updateRunner update.Runner
-	sessions     *auth.SessionStore
+	cfg           Config
+	hv            virt.Backend
+	st            *store.Store
+	hub           *metrics.Hub
+	ds            *storage.Manager
+	net           *netcfg.Manager
+	backupRun     backup.Runner
+	directory     *auth.LDAP
+	updater       *update.Client
+	updateRunner  update.Runner
+	datastoreWait time.Duration
+	sessions      *auth.SessionStore
 	// verifyBootWait is how long a restored copy must stay running for the
 	// verification to count as passed.
 	verifyBootWait time.Duration
@@ -107,6 +111,7 @@ func New(cfg Config, d Deps) *Server {
 		directory:      d.Directory,
 		updater:        updater,
 		updateRunner:   runner,
+		datastoreWait:  d.DatastoreWait,
 		sessions:       auth.NewSessions(12 * time.Hour),
 		verifyBootWait: bootWait,
 		web:            d.Web,

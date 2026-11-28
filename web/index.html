@@ -61,6 +61,9 @@
         <label>ISO<input name="iso" placeholder="путь на хосте; пусто — отсоединить"></label>
         <label>Добавить диск, ГиБ<input name="disk_gib" type="number" min="0" placeholder="0 — не добавлять"></label>
         <label>Добавить сеть<input name="nic" placeholder="имя сети libvirt"></label>
+        <label class="inline"><input type="checkbox" name="autostart"> автозапуск при старте хоста</label>
+        <label>Порядок запуска<input name="start_order" type="number" min="0" placeholder="0 — первым"></label>
+        <label>Задержка после запуска, с<input name="start_delay" type="number" min="0" placeholder="0"></label>
       </div>
       <div class="note">
         Конфигурацию меняют только у выключенной машины. Уже добавленные диски и карты

@@ -31,5 +31,10 @@ jobs:
       - name: Test
         run: make test
 
+      # The expiry timer and the guest shutdown call into managers from other
+      # goroutines; the race detector is the only thing that checks that.
+      - name: Test with the race detector
+        run: go test -race -mod=vendor ./...
+
       - name: Build
         run: make build

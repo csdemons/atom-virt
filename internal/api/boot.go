@@ -138,6 +138,19 @@ func (s *Server) ShutdownGuests(ctx context.Context) {
 		}(name)
 	}
 	wg.Wait()
+
+	// Report what the deadline cost us: a guest that did not power off is the
+	// difference between an orderly shutdown and a power cut.
+	var still []string
+	for _, name := range names {
+		if d, err := s.hv.Get(context.Background(), name); err == nil && d.State == virt.StateRunning {
+			still = append(still, name)
+		}
+	}
+	if len(still) > 0 {
+		log.Printf("таймаут остановки: %v всё ещё работают", still)
+		return
+	}
 	log.Printf("гости остановлены")
 }
 

@@ -212,8 +212,12 @@ func (s *Server) handleDeleteBackup(w http.ResponseWriter, r *http.Request, file
 
 // handleRestoreBackup extracts an archive into a datastore and defines the VM.
 // publishNoClobber moves src to dst without ever replacing an existing file.
-// A hard link is the cheap atomic way to do that; filesystems without links
-// (some NFS mounts) fall back to a checked rename.
+//
+// Hard links are the only primitive used here: link(2) is atomic and fails with
+// EEXIST when dst appears, so there is no window in which a file created by
+// someone else could be overwritten. Filesystems without hard links get an
+// explicit error instead of a Stat→Rename fallback, because that fallback is
+// exactly the race this function exists to remove.
 func publishNoClobber(src, dst string) error {
 	err := os.Link(src, dst)
 	if err == nil {
@@ -222,10 +226,8 @@ func publishNoClobber(src, dst string) error {
 	if errors.Is(err, os.ErrExist) {
 		return os.ErrExist
 	}
-	if _, statErr := os.Stat(dst); statErr == nil {
-		return os.ErrExist
-	}
-	return os.Rename(src, dst)
+	return fmt.Errorf("датастор не поддерживает атомарную публикацию без перезаписи "+
+		"(нужны hard links): %w", err)
 }
 
 func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request, file string) {

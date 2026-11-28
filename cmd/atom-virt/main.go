@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"syscall"
@@ -53,7 +54,7 @@ func main() {
 		updateRepo  = flag.String("update-repo", "csdemons/atom-virt", "GitHub repository to check for releases")
 		updateCheck = flag.Bool("update-check", false, "print whether a newer release exists and exit")
 		updateApply = flag.Bool("update", false, "install the newest release and exit (needs root)")
-		stopGuests  = flag.Bool("stop-guests", true, "on shutdown, ask running guests to power off")
+		stopGuests  = flag.String("stop-guests", "auto", "stop guests on shutdown: auto (only on host shutdown), always, never")
 
 		ldapURL     = flag.String("ldap-url", "", "LDAP/ALD URL, e.g. ldaps://dc1.example.ru:636; empty disables directory login")
 		ldapBase    = flag.String("ldap-base", "", "base DN for the user search, e.g. dc=example,dc=ru")
@@ -205,40 +206,63 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
-	go func() {
-		<-stop
-		log.Printf("shutting down")
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(ctx)
-
-		// A host shutdown should not be a power cut for the guests: ask each one
-		// to power off and give them the configured grace period.
-		if *stopGuests {
-			gctx, gcancel := context.WithTimeout(context.Background(), *shutdownTO+30*time.Second)
-			defer gcancel()
-			handler.ShutdownGuests(gctx)
-		}
-	}()
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 
 	useTLS := *tlsCert != "" || *tlsKey != ""
 	if useTLS && (*tlsCert == "" || *tlsKey == "") {
 		log.Fatalf("нужны оба флага: -tls-cert и -tls-key")
 	}
 
+	serveErr := make(chan error, 1)
 	log.Printf("listening on %s://%s (backend %s, data %s)", scheme(useTLS), *listenAddr, hv.Name(), *dataDir)
-	var serveErr error
-	if useTLS {
-		serveErr = httpSrv.ListenAndServeTLS(*tlsCert, *tlsKey)
-	} else {
-		serveErr = httpSrv.ListenAndServe()
-	}
-	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-		log.Fatalf("http server: %v", serveErr)
+	go func() {
+		if useTLS {
+			serveErr <- httpSrv.ListenAndServeTLS(*tlsCert, *tlsKey)
+			return
+		}
+		serveErr <- httpSrv.ListenAndServe()
+	}()
+
+	// Shutdown runs on the main goroutine on purpose: the process must not exit
+	// while the guests are still being asked to power off. A signal that only
+	// restarts the panel must not stop the machines at all.
+	select {
+	case err := <-serveErr:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("http server: %v", err)
+		}
+	case sig := <-sigCh:
+		log.Printf("получен %s, останавливаюсь", sig)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = httpSrv.Shutdown(ctx)
+		cancel()
+
+		if stopsGuests(*stopGuests) {
+			gctx, gcancel := context.WithTimeout(context.Background(), *shutdownTO+30*time.Second)
+			handler.ShutdownGuests(gctx)
+			gcancel()
+		} else {
+			log.Printf("остановка только панели: гости продолжают работать")
+		}
 	}
 	log.Printf("stopped")
+}
+
+// stopsGuests decides whether SIGTERM means "the host is going down" or "the
+// panel is being restarted". An update of Atom Virt must not stop the machines;
+// a host shutdown must.
+func stopsGuests(mode string) bool {
+	switch mode {
+	case "always":
+		return true
+	case "never":
+		return false
+	}
+	return sysinfo.HostShuttingDown(context.Background(), func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		return exec.CommandContext(ctx, name, args...).CombinedOutput()
+	})
 }
 
 func scheme(tls bool) string {

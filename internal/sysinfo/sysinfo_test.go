@@ -1,9 +1,39 @@
 package sysinfo
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 )
+
+func TestHostShuttingDown(t *testing.T) {
+	ctx := context.Background()
+
+	// shutdown.target active: the machine is going down.
+	running := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "systemctl" && args[len(args)-1] == "shutdown.target" {
+			return []byte("active\n"), nil
+		}
+		return nil, nil
+	}
+	if !HostShuttingDown(ctx, running) {
+		t.Fatal("an active shutdown.target means the host is going down")
+	}
+
+	// Only the service is being restarted: shutdown.target is not active and
+	// systemctl exits non-zero.
+	inactive := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		return nil, errors.New("inactive")
+	}
+	if HostShuttingDown(ctx, inactive) {
+		t.Fatal("a unit restart must not look like a host shutdown")
+	}
+
+	if HostShuttingDown(ctx, nil) {
+		t.Fatal("no runner and no scheduled shutdown means not shutting down")
+	}
+}
 
 func TestCapEff(t *testing.T) {
 	// A real line from /proc/self/status of a service with CAP_NET_ADMIN.

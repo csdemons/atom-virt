@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -17,13 +18,16 @@ const addrJSON = `[
 ]`
 
 type fakeRunner struct {
+	mu      sync.Mutex // the expiry timer calls Run from another goroutine
 	log     []string
 	respond func(name string, args []string) (string, error)
 }
 
 func (f *fakeRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	line := name + " " + strings.Join(args, " ")
+	f.mu.Lock()
 	f.log = append(f.log, line)
+	f.mu.Unlock()
 
 	// State reads are answered first so a test only has to describe the
 	// commands it wants to fail.
@@ -41,6 +45,8 @@ func (f *fakeRunner) Run(ctx context.Context, name string, args ...string) ([]by
 }
 
 func (f *fakeRunner) called(substr string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for _, line := range f.log {
 		if strings.Contains(line, substr) {
 			return true

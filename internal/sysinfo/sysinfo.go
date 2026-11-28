@@ -2,6 +2,7 @@
 package sysinfo
 
 import (
+	"context"
 	"os"
 	"strconv"
 	"strings"
@@ -41,4 +42,25 @@ func capEff(status string) (uint64, bool) {
 		return mask, true
 	}
 	return 0, false
+}
+
+// CommandRunner runs one command. It is a parameter rather than a global so the
+// shutdown decision can be tested without systemd.
+type CommandRunner func(ctx context.Context, name string, args ...string) ([]byte, error)
+
+// HostShuttingDown tells a host shutdown apart from a restart of the panel.
+// Both arrive as SIGTERM, and stopping the guests on `systemctl restart
+// atom-virt` would turn every update into an outage.
+func HostShuttingDown(ctx context.Context, run CommandRunner) bool {
+	// A scheduled shutdown writes this file; it is the cheapest signal.
+	if _, err := os.Stat("/run/systemd/shutdown/scheduled"); err == nil {
+		return true
+	}
+	if run == nil {
+		return false
+	}
+	// During a shutdown systemd activates shutdown.target. A restart of one unit
+	// does not.
+	_, err := run(ctx, "systemctl", "is-active", "--quiet", "shutdown.target")
+	return err == nil
 }

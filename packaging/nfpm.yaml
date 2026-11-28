@@ -14,10 +14,17 @@ vendor: atom-virt
 homepage: https://github.com/csdemons/atom-virt
 license: MIT
 
+# Only what the service cannot start without. Everything else is a feature:
+# without ovmf there is no UEFI, without swtpm no TPM, without open-iscsi no
+# iSCSI datastores, without ldap-utils no directory login. Making those hard
+# dependencies would break `dpkg -i` on an offline host for features the
+# operator may not use.
 depends:
   - libvirt-daemon-system
   - qemu-system-x86
   - qemu-utils
+
+recommends:
   - ovmf
   - swtpm
   - open-iscsi

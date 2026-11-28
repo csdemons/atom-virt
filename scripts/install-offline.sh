@@ -27,11 +27,9 @@ if [ -z "$DEB" ]; then
     exit 1
 fi
 
-# Runtime requirements. The deb declares dependencies, but on an offline machine
-# apt cannot fetch them, so failing early with a list beats a half-installed
-# package.
+# Hard requirements: the service cannot start without them.
 MISSING=""
-for pkg in libvirt-daemon-system qemu-system-x86 qemu-utils ovmf swtpm open-iscsi; do
+for pkg in libvirt-daemon-system qemu-system-x86 qemu-utils; do
     if ! dpkg -s "$pkg" >/dev/null 2>&1; then
         MISSING="$MISSING $pkg"
     fi
@@ -48,6 +46,22 @@ if [ -n "$MISSING" ]; then
 Без них atom-virt установится, но не запустится: ему нужен libvirtd и qemu.
 EOF
     exit 1
+fi
+
+# Optional: the service runs without these, the features do not.
+OPTIONAL=""
+for pkg in ovmf swtpm open-iscsi ldap-utils; do
+    if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+        OPTIONAL="$OPTIONAL $pkg"
+    fi
+done
+if [ -n "$OPTIONAL" ]; then
+    cat <<EOF
+Замечание: нет пакетов$OPTIONAL
+
+Сервис запустится, но недоступны: UEFI и Secure Boot (ovmf), TPM 2.0 (swtpm),
+iSCSI-хранилища (open-iscsi), вход через ALD/LDAP (ldap-utils).
+EOF
 fi
 
 echo "== установка пакета"

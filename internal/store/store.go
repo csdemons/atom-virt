@@ -73,9 +73,13 @@ type Template struct {
 
 // Task states.
 const (
-	TaskRunning = "running"
-	TaskDone    = "done"
-	TaskFailed  = "failed"
+	TaskRunning   = "running"
+	TaskDone      = "done"
+	TaskFailed    = "failed"
+	TaskCancelled = "cancelled"
+	// TaskInterrupted marks a job that was running when the service stopped:
+	// the work did not finish, and saying "running" forever would be a lie.
+	TaskInterrupted = "interrupted"
 )
 
 // User is a local account. Source is "local" today; an LDAP-backed account
@@ -124,6 +128,12 @@ type Task struct {
 	StartedAt  time.Time  `json:"started_at"`
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
 	DurationMS int64      `json:"duration_ms,omitempty"`
+	// Progress is 0..100 and Stage is a short human-readable step. Long jobs set
+	// them while they run so an operator can tell "still working" from "stuck".
+	Progress int    `json:"progress,omitempty"`
+	Stage    string `json:"stage,omitempty"`
+	// Cancellable says whether this job can still be stopped.
+	Cancellable bool `json:"cancellable,omitempty"`
 }
 
 // maxTasks bounds the audit trail in the JSON document.
@@ -547,6 +557,104 @@ func (s *Store) FinishTask(id string, err error) error {
 		return s.saveLocked()
 	}
 	return fmt.Errorf("%w: task %s", ErrNotFound, id)
+}
+
+// MarkTaskCancellable flags a task as one that can still be stopped.
+func (s *Store) MarkTaskCancellable(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for i := range s.doc.Tasks {
+		if s.doc.Tasks[i].ID != id {
+			continue
+		}
+		s.doc.Tasks[i].Cancellable = true
+		return s.saveLocked()
+	}
+	return fmt.Errorf("%w: task %s", ErrNotFound, id)
+}
+
+// GetTask returns one task by id.
+func (s *Store) GetTask(id string) (Task, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, t := range s.doc.Tasks {
+		if t.ID == id {
+			return t, true
+		}
+	}
+	return Task{}, false
+}
+
+// UpdateTask records progress without closing the task.
+func (s *Store) UpdateTask(id string, progress int, stage string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for i := range s.doc.Tasks {
+		if s.doc.Tasks[i].ID != id {
+			continue
+		}
+		if progress >= 0 {
+			s.doc.Tasks[i].Progress = progress
+		}
+		if stage != "" {
+			s.doc.Tasks[i].Stage = stage
+		}
+		return s.saveLocked()
+	}
+	return fmt.Errorf("%w: task %s", ErrNotFound, id)
+}
+
+// CancelTask marks a running task as cancelled. The job itself decides when it
+// stops; this only records the intent and the final state.
+func (s *Store) CancelTask(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now().UTC()
+	for i := range s.doc.Tasks {
+		if s.doc.Tasks[i].ID != id {
+			continue
+		}
+		if s.doc.Tasks[i].State != TaskRunning {
+			return fmt.Errorf("task %s is not running", id)
+		}
+		s.doc.Tasks[i].State = TaskCancelled
+		s.doc.Tasks[i].Message = "отменено пользователем"
+		s.doc.Tasks[i].FinishedAt = &now
+		s.doc.Tasks[i].DurationMS = now.Sub(s.doc.Tasks[i].StartedAt).Milliseconds()
+		s.doc.Tasks[i].Cancellable = false
+		return s.saveLocked()
+	}
+	return fmt.Errorf("%w: task %s", ErrNotFound, id)
+}
+
+// InterruptRunningTasks marks every task still "running" as interrupted. It is
+// called at startup: a job cannot survive the process that ran it, and leaving
+// it "running" forever would mislead whoever looks at the journal.
+func (s *Store) InterruptRunningTasks() (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now().UTC()
+	count := 0
+	for i := range s.doc.Tasks {
+		if s.doc.Tasks[i].State != TaskRunning {
+			continue
+		}
+		s.doc.Tasks[i].State = TaskInterrupted
+		s.doc.Tasks[i].Message = "прервано перезапуском сервиса"
+		s.doc.Tasks[i].FinishedAt = &now
+		s.doc.Tasks[i].DurationMS = now.Sub(s.doc.Tasks[i].StartedAt).Milliseconds()
+		s.doc.Tasks[i].Cancellable = false
+		count++
+	}
+	if count == 0 {
+		return 0, nil
+	}
+	return count, s.saveLocked()
 }
 
 // ListTasks returns tasks newest first, at most limit of them.

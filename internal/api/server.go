@@ -77,6 +77,7 @@ type Server struct {
 	// verifyBootWait is how long a restored copy must stay running for the
 	// verification to count as passed.
 	verifyBootWait time.Duration
+	jobs           *jobs
 	web            fs.FS
 	started        time.Time
 	reqs           int64
@@ -116,6 +117,7 @@ func New(cfg Config, d Deps) *Server {
 		verifyBootWait: bootWait,
 		web:            d.Web,
 		started:        time.Now(),
+		jobs:           newJobs(),
 	}
 }
 
@@ -215,6 +217,10 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 	case "datastores":
 		s.routeDatastores(w, r, seg)
 	case "tasks":
+		if len(seg) > 1 {
+			s.routeTask(w, r, seg)
+			return
+		}
 		s.handleTasks(w, r)
 	case "stream":
 		s.handleStream(w, r)

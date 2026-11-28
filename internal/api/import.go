@@ -1,9 +1,11 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -37,12 +39,28 @@ type importVMRequest struct {
 
 // handleImportVM turns an existing disk image into a machine.
 func (s *Server) handleImportVM(w http.ResponseWriter, r *http.Request) {
+	s.importVM(w, r, false)
+}
+
+// importVM is the body shared by the synchronous call and the background job.
+func (s *Server) importVM(w http.ResponseWriter, r *http.Request, background bool) {
 	if r.Method != http.MethodPost {
 		methodNotAllowed(w, "POST")
 		return
 	}
 	if err := s.maintenanceBlocks(); err != nil {
 		s.fail(w, err)
+		return
+	}
+	if !background && wantsAsync(r) {
+		// The request body is read by the handler; clone it so the background
+		// call sees the same JSON.
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		s.runAsync(w, r, "vm.import", "import", func(w http.ResponseWriter, r *http.Request) {
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			s.importVM(w, r, true)
+		})
 		return
 	}
 	var req importVMRequest

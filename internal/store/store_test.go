@@ -9,6 +9,59 @@ import (
 	"time"
 )
 
+// TestTaskLifecycle covers progress, cancellation and the restart case: a job
+// that was running when the service stopped must not stay "running" forever.
+func TestTaskLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	task, err := st.StartTask("vm.backup", "db-01", "dmitry")
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if err := st.MarkTaskCancellable(task.ID); err != nil {
+		t.Fatalf("cancellable: %v", err)
+	}
+	if err := st.UpdateTask(task.ID, 40, "копирование диска"); err != nil {
+		t.Fatalf("progress: %v", err)
+	}
+
+	got, ok := st.GetTask(task.ID)
+	if !ok {
+		t.Fatal("task not found")
+	}
+	if got.Progress != 40 || got.Stage != "копирование диска" || !got.Cancellable {
+		t.Fatalf("progress not recorded: %+v", got)
+	}
+
+	if err := st.CancelTask(task.ID); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	got, _ = st.GetTask(task.ID)
+	if got.State != TaskCancelled || got.FinishedAt == nil {
+		t.Fatalf("task not cancelled: %+v", got)
+	}
+
+	running, err := st.StartTask("vm.import", "legacy", "dmitry")
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	n, err := st.InterruptRunningTasks()
+	if err != nil {
+		t.Fatalf("interrupt: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("interrupted %d tasks, want 1", n)
+	}
+	got, _ = st.GetTask(running.ID)
+	if got.State != TaskInterrupted || got.Message == "" {
+		t.Fatalf("task not marked interrupted: %+v", got)
+	}
+}
+
 func TestPersistence(t *testing.T) {
 	dir := t.TempDir()
 

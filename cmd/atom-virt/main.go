@@ -87,6 +87,14 @@ func main() {
 	if err != nil {
 		log.Fatalf("metadata: %v", err)
 	}
+	// A background job cannot outlive the process that ran it. At startup the
+	// ones still marked "running" become "interrupted", so the journal tells the
+	// truth instead of showing work that is not happening.
+	if n, err := st.InterruptRunningTasks(); err != nil {
+		log.Printf("журнал задач: %v", err)
+	} else if n > 0 {
+		log.Printf("прервано незавершённых задач: %d", n)
+	}
 	node, err := os.Hostname()
 	if err != nil || node == "" {
 		node = "atom-virt"
@@ -238,6 +246,13 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		_ = httpSrv.Shutdown(ctx)
 		cancel()
+
+		// Background jobs get a moment to land their final write; a job killed
+		// mid-save would leave the metadata half-written.
+		handler.CancelJobs()
+		if !handler.WaitJobs(30 * time.Second) {
+			log.Printf("фоновые задачи не завершились за 30 секунд")
+		}
 
 		if stopsGuests(*stopGuests) {
 			gctx, gcancel := context.WithTimeout(context.Background(), *shutdownTO+30*time.Second)

@@ -93,6 +93,18 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{"tasks": s.st.ListTasks(limit)})
 }
 
+// routeTask handles /tasks/{id} and /tasks/{id}/cancel.
+func (s *Server) routeTask(w http.ResponseWriter, r *http.Request, seg []string) {
+	switch {
+	case len(seg) == 2:
+		s.handleTask(w, r, seg[1])
+	case len(seg) == 3 && seg[2] == "cancel":
+		s.handleTaskCancel(w, r, seg[1])
+	default:
+		writeError(w, http.StatusNotFound, "not_found", "unknown endpoint")
+	}
+}
+
 // --- VMs -------------------------------------------------------------------
 
 func (s *Server) routeVMs(w http.ResponseWriter, r *http.Request, seg []string) {

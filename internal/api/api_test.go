@@ -2039,6 +2039,54 @@ func TestPermissionsSplit(t *testing.T) {
 	}
 }
 
+// TestAsyncBackup runs the same handler as a background job and follows it
+// through the task journal.
+func TestAsyncBackup(t *testing.T) {
+	h := newHarness(t, "")
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "async-vm", "template": "debian-12",
+	}); code != http.StatusCreated {
+		t.Fatalf("create: want 201, got %d", code)
+	}
+
+	code, body := h.do(t, http.MethodPost, "/api/v1/vms/async-vm/backup?async=1", nil)
+	if code != http.StatusAccepted {
+		t.Fatalf("async backup: want 202, got %d (%v)", code, body)
+	}
+	task, _ := body["task"].(map[string]interface{})
+	id, _ := task["id"].(string)
+	if id == "" {
+		t.Fatalf("no task id in %v", body)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		_, got := h.do(t, http.MethodGet, "/api/v1/tasks/"+id, nil)
+		state, _ := got["state"].(string)
+		if state == "done" {
+			// Let the worker finish its final write before the temp directory
+			// disappears with the test.
+			h.api.WaitJobs(5 * time.Second)
+			return
+		}
+		if state == "failed" || state == "interrupted" {
+			t.Fatalf("job ended as %s: %v", state, got)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("the background job did not finish in time")
+}
+
+func TestTaskCancelUnknown(t *testing.T) {
+	h := newHarness(t, "")
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/tasks/does-not-exist/cancel", nil); code != http.StatusConflict {
+		t.Fatalf("cancel of an unknown task: want 409, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodGet, "/api/v1/tasks/does-not-exist", nil); code != http.StatusNotFound {
+		t.Fatalf("unknown task: want 404, got %d", code)
+	}
+}
+
 func TestTemplateISO(t *testing.T) {
 	h := newHarness(t, "")
 

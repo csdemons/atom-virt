@@ -226,6 +226,12 @@ func libvirtTPMDir(uuid string) string {
 // handleBackupVM writes one VM into an archive. The VM must be stopped: a disk
 // copy of a running guest is the same gamble as cloning one.
 func (s *Server) handleBackupVM(w http.ResponseWriter, r *http.Request, name string) {
+	if wantsAsync(r) {
+		s.runAsync(w, r, "vm.backup", name, func(w http.ResponseWriter, r *http.Request) {
+			s.handleBackupVM(w, r, name)
+		})
+		return
+	}
 	task := s.startTask(r, "vm.backup", name)
 	archive, err := s.backupVM(r.Context(), name, PrincipalFrom(r.Context()).Name)
 	if err != nil {
@@ -316,6 +322,12 @@ func copyDirInto(src, dst string) error {
 }
 
 func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request, file string) {
+	if wantsAsync(r) {
+		s.runAsync(w, r, "backup.restore", file, func(w http.ResponseWriter, r *http.Request) {
+			s.handleRestoreBackup(w, r, file)
+		})
+		return
+	}
 	if !backupFileRE.MatchString(file) {
 		s.failf(w, http.StatusBadRequest, "invalid", "недопустимое имя архива")
 		return

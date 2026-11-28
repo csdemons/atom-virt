@@ -268,14 +268,34 @@ function renderTasks(tasks) {
   for (const t of tasks) {
     const when = new Date(t.started_at).toLocaleString();
     const dur = t.duration_ms ? t.duration_ms + " мс" : "—";
+    const stage = t.stage ? t.stage + (t.progress ? " · " + t.progress + "%" : "") : "";
+    const cell = el("td", { class: "mono", text: stage || t.message || "" });
+    if (t.cancellable && t.state === "running") {
+      cell.append(" ", el("button", {
+        class: "small danger", text: "Отменить",
+        onclick: () => cancelTask(t.id),
+      }));
+    }
     body.append(el("tr", {},
       el("td", { class: "mono", text: when }),
       el("td", { text: t.kind }),
       el("td", { text: t.target }),
       el("td", {}, stateBadge(t.state === "done" ? "running" : t.state === "failed" ? "crashed" : "paused")),
       el("td", { text: dur }),
-      el("td", { class: "mono", text: t.message || "" })
+      cell
     ));
+  }
+}
+
+// cancelTask asks the server to stop a running job. The job notices at its next
+// checkpoint and lands in the journal as "cancelled".
+async function cancelTask(id) {
+  try {
+    await api("/tasks/" + encodeURIComponent(id) + "/cancel", { method: "POST" });
+    toast("отмена запрошена");
+    await loadTasks();
+  } catch (e) {
+    toast(e.message, true);
   }
 }
 

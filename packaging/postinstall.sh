@@ -26,14 +26,24 @@ if [ -d /etc/systemd/system ]; then
     systemctl daemon-reload || true
 fi
 
-cat <<'EOF'
-atom-virt установлен.
+# Enable and start on a real system. Inside a chroot or an image build there is
+# no systemd to talk to, hence the guard and the swallowed errors.
+if [ -d /run/systemd/system ]; then
+    systemctl enable atom-virt.service >/dev/null 2>&1 || true
+    if ! systemctl start atom-virt.service 2>/dev/null; then
+        echo "не удалось запустить сервис: systemctl status atom-virt"
+    fi
+fi
 
-1. Задайте токен или создайте администратора при первом запуске:
-   /etc/atom-virt/atom-virt.env  (ATOM_VIRT_TOKEN=...)
-2. Запустите сервис:
-   systemctl enable --now atom-virt
-3. Откройте http://<host>:8080 и войдите.
-   Пароль первого администратора печатается в журнал один раз:
+cat <<'EOF'
+atom-virt установлен и запущен.
+
+1. Пароль администратора напечатан один раз в журнале:
    journalctl -u atom-virt | grep admin
+2. Откройте панель: http://<адрес-хоста>:8080
+   Порт задаётся в /etc/systemd/system/atom-virt.service (-listen).
+3. Смените пароль администратора сразу после первого входа.
+
+Если вместо пароля нужен статический токен для автоматизации —
+задайте ATOM_VIRT_TOKEN в /etc/atom-virt/atom-virt.env и перезапустите сервис.
 EOF

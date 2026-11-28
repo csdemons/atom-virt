@@ -29,6 +29,9 @@ tar -cf - \
 cp README.md LICENSE "${OUT}/"
 cp -r docs/* "${OUT}/docs/"
 cp scripts/install-offline.sh "${OUT}/scripts/"
+# The bundle travels to Linux machines; make sure the script arrives runnable
+# even if the repository was checked out on a filesystem without exec bits.
+chmod +x "${OUT}/scripts/install-offline.sh"
 
 # Checksums so the bundle can be verified after a transfer through a USB stick.
 ( cd "${OUT}" && find . -type f ! -name SHA256SUMS -print0 | xargs -0 sha256sum > SHA256SUMS )

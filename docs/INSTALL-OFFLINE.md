@@ -50,7 +50,7 @@ wsl
 # ВАЖНО: работайте в ext4 (~), а не в /mnt/c
 git clone https://github.com/csdemons/atom-virt.git ~/atom-virt
 cd ~/atom-virt
-./scripts/dev-setup-wsl.sh       # apt: libvirt-dev, pkg-config, make; go install nfpm
+sh ./scripts/dev-setup-wsl.sh       # apt: libvirt-dev, pkg-config, make; go install nfpm
 
 make test
 make build
@@ -118,7 +118,7 @@ atom-virt-1.0.0/
 tar xzf atom-virt-1.0.0.tar.gz
 cd atom-virt-1.0.0
 sha256sum -c SHA256SUMS
-sudo ./scripts/install-offline.sh            # или --token <токен>
+sudo sh ./scripts/install-offline.sh            # или --token <токен>
 ```
 
 Скрипт сначала проверяет системные пакеты и, если чего-то нет, перечисляет их и

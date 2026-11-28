@@ -37,7 +37,7 @@ jobs:
         run: make deb VERSION="${GITHUB_REF_NAME#v}"
 
       - name: Build the offline bundle
-        run: ./scripts/build-bundle.sh "${GITHUB_REF_NAME#v}"
+        run: sh ./scripts/build-bundle.sh "${GITHUB_REF_NAME#v}"
 
       - name: Publish release assets
         uses: softprops/action-gh-release@v2

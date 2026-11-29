@@ -166,6 +166,35 @@ func (b *Backend) Create(ctx context.Context, spec virt.Spec) (virt.Domain, erro
 }
 
 // DefineExisting implements virt.Backend.
+// SetResources grows vCPUs and memory of a running domain.
+//
+// LIVE changes the running guest, CONFIG makes it survive a reboot: doing only
+// one of them is how a machine ends up with 8 vCPUs now and 2 after restart.
+func (b *Backend) SetResources(ctx context.Context, name string, vcpus, memoryMiB int) (virt.Domain, error) {
+	b.mu.Lock()
+	dom, err := b.lookup(name)
+	b.mu.Unlock()
+	if err != nil {
+		return virt.Domain{}, err
+	}
+	defer dom.Free()
+
+	if vcpus > 0 {
+		flags := lv.DOMAIN_VCPU_LIVE | lv.DOMAIN_VCPU_CONFIG
+		if err := dom.SetVcpusFlags(uint(vcpus), flags); err != nil {
+			return virt.Domain{}, fmt.Errorf("set vcpus %s: %w", name, err)
+		}
+	}
+	if memoryMiB > 0 {
+		// SetMemoryFlags takes KiB.
+		flags := lv.DOMAIN_MEM_LIVE | lv.DOMAIN_MEM_CONFIG
+		if err := dom.SetMemoryFlags(uint64(memoryMiB)*1024, flags); err != nil {
+			return virt.Domain{}, fmt.Errorf("set memory %s: %w", name, err)
+		}
+	}
+	return b.Get(ctx, name)
+}
+
 // SetAutostart turns libvirt's own autostart flag on or off.
 func (b *Backend) SetAutostart(ctx context.Context, name string, on bool) error {
 	b.mu.Lock()
@@ -433,21 +462,23 @@ func (b *Backend) Clone(ctx context.Context, source string, spec virt.CloneSpec)
 	}
 
 	newSpec := virt.Spec{
-		Name:        spec.Name,
-		MemoryMiB:   p.Memory.MiB(),
-		VCPUs:       p.vcpus(),
-		DiskPath:    target,
-		DiskFormat:  "qcow2",
-		Network:     network,
-		Bridge:      bridge,
-		MAC:         spec.MAC,
-		Firmware:    p.firmware(),
-		SecureBoot:  p.secureBoot(),
-		TPM:         p.hasTPM(),
-		PinCPUs:     p.pinCPUs(),
-		HostDevices: p.hostDevices(),
-		HugePages:   p.hugePages(),
-		NUMANode:    p.numaNode(),
+		Name:         spec.Name,
+		MemoryMiB:    p.Memory.MiB(),
+		VCPUs:        p.vcpus(),
+		MaxVCPUs:     p.maxVCPUs(),
+		MaxMemoryMiB: p.MaxMemory.MiB(),
+		DiskPath:     target,
+		DiskFormat:   "qcow2",
+		Network:      network,
+		Bridge:       bridge,
+		MAC:          spec.MAC,
+		Firmware:     p.firmware(),
+		SecureBoot:   p.secureBoot(),
+		TPM:          p.hasTPM(),
+		PinCPUs:      p.pinCPUs(),
+		HostDevices:  p.hostDevices(),
+		HugePages:    p.hugePages(),
+		NUMANode:     p.numaNode(),
 	}
 	if newSpec.MemoryMiB <= 0 {
 		newSpec.MemoryMiB = 1024
@@ -1183,22 +1214,24 @@ func (b *Backend) describe(d *lv.Domain) (virt.Domain, error) {
 	p := parseDomainXML(desc)
 
 	dom := virt.Domain{
-		Name:        name,
-		UUID:        uuid,
-		State:       mapState(st),
-		MemoryMiB:   p.Memory.MiB(),
-		VCPUs:       p.vcpus(),
-		Persistent:  true,
-		Disks:       p.disks(),
-		Interfaces:  p.interfaces(),
-		ISO:         p.isoPath(),
-		Firmware:    p.firmware(),
-		SecureBoot:  p.secureBoot(),
-		TPM:         p.hasTPM(),
-		PinCPUs:     p.pinCPUs(),
-		HostDevices: p.hostDevices(),
-		HugePages:   p.hugePages(),
-		NUMANode:    p.numaNode(),
+		Name:         name,
+		UUID:         uuid,
+		State:        mapState(st),
+		MemoryMiB:    p.Memory.MiB(),
+		VCPUs:        p.vcpus(),
+		MaxVCPUs:     p.maxVCPUs(),
+		MaxMemoryMiB: p.MaxMemory.MiB(),
+		Persistent:   true,
+		Disks:        p.disks(),
+		Interfaces:   p.interfaces(),
+		ISO:          p.isoPath(),
+		Firmware:     p.firmware(),
+		SecureBoot:   p.secureBoot(),
+		TPM:          p.hasTPM(),
+		PinCPUs:      p.pinCPUs(),
+		HostDevices:  p.hostDevices(),
+		HugePages:    p.hugePages(),
+		NUMANode:     p.numaNode(),
 	}
 	if autostart, err := d.GetAutostart(); err == nil {
 		dom.Autostart = autostart
@@ -1258,7 +1291,8 @@ type domainDesc struct {
 	UUID         string     `xml:"uuid"`
 	CreationTime string     `xml:"creationTime"`
 	Memory       memValue   `xml:"memory"`
-	VCPU         string     `xml:"vcpu"`
+	MaxMemory    memValue   `xml:"maxMemory"`
+	VCPU         vcpuDesc   `xml:"vcpu"`
 	Devices      devicesXML `xml:"devices"`
 	OS           struct {
 		Firmware string `xml:"firmware,attr"`
@@ -1458,9 +1492,29 @@ func (d snapshotDesc) hasMemory() bool {
 	return d.Memory.Snapshot == "internal" || d.Memory.Snapshot == "external"
 }
 
+// vcpuDesc is the vcpu element: the text is the ceiling, current is what the
+// guest is running with after a hot-plug.
+type vcpuDesc struct {
+	Current string `xml:"current,attr"`
+	Value   string `xml:",chardata"`
+}
+
 func (d domainDesc) vcpus() int {
-	v, _ := strconv.Atoi(strings.TrimSpace(d.VCPU))
+	if cur := strings.TrimSpace(d.VCPU.Current); cur != "" {
+		if v, err := strconv.Atoi(cur); err == nil {
+			return v
+		}
+	}
+	v, _ := strconv.Atoi(strings.TrimSpace(d.VCPU.Value))
 	return v
+}
+
+// maxVCPUs is the ceiling declared at define time.
+func (d domainDesc) maxVCPUs() int {
+	if v, err := strconv.Atoi(strings.TrimSpace(d.VCPU.Value)); err == nil {
+		return v
+	}
+	return d.vcpus()
 }
 
 func (d domainDesc) disks() []virt.Disk {

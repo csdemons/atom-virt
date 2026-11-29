@@ -101,6 +101,9 @@ function renderVMs() {
         actions.append(el("button", { class: "small ghost", text: "Консоль", onclick: () => openConsole(vm.name) }));
       }
       if (write) {
+        actions.append(el("button", { class: "small ghost", text: "Ресурсы", onclick: () => hotplugVM(vm) }));
+      }
+      if (write) {
         actions.append(el("button", { class: "small ghost", text: "Изменить", onclick: () => openEditVM(vm) }));
         if (vm.state !== "running") {
           actions.append(el("button", { class: "small ghost", text: "Диск", onclick: () => resizeDisk(vm) }));
@@ -1420,6 +1423,30 @@ function fillSelect(select, values) {
     select.append(el("option", { value: value, text: value }));
   }
   if (previous && values.includes(previous)) select.value = previous;
+}
+
+// hotplugVM grows a running machine without a reboot. The ceiling is fixed when
+// the machine was defined, so the prompt shows it instead of letting the server
+// answer with a refusal after the fact.
+async function hotplugVM(vm) {
+  const maxCPU = vm.max_vcpus || vm.vcpus;
+  const maxMem = vm.max_memory_mib || vm.memory_mib;
+  const vcpus = window.prompt(
+    "vCPU (сейчас " + vm.vcpus + ", потолок " + maxCPU + ")", String(vm.vcpus));
+  if (vcpus === null) return;
+  const memory = window.prompt(
+    "Память, МиБ (сейчас " + vm.memory_mib + ", потолок " + maxMem + ")", String(vm.memory_mib));
+  if (memory === null) return;
+  try {
+    await api("/vms/" + encodeURIComponent(vm.name) + "/hotplug", {
+      method: "POST",
+      body: JSON.stringify({ vcpus: Number(vcpus) || 0, memory_mib: Number(memory) || 0 }),
+    });
+    toast("ресурсы машины " + vm.name + " изменены");
+    await loadAll();
+  } catch (e) {
+    toast(e.message, true);
+  }
 }
 
 function openEditVM(vm) {

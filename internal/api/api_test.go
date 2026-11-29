@@ -2180,6 +2180,60 @@ func TestHostPCIEndpoint(t *testing.T) {
 	}
 }
 
+// TestHotplug covers growing a running machine: only upwards, only within the
+// headroom declared at creation.
+func TestHotplug(t *testing.T) {
+	h := newHarness(t, "")
+	code, vm := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "hot-vm", "template": "debian-12",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create: want 201, got %d", code)
+	}
+	// The template is 1024 MiB / 2 vCPU, so the headroom is 2048 MiB / 4 vCPU.
+	if vm["max_vcpus"] != float64(4) || vm["max_memory_mib"] != float64(2048) {
+		t.Fatalf("unexpected headroom: %v", vm)
+	}
+
+	// A stopped machine is changed through PUT, not here.
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/hot-vm/hotplug", map[string]interface{}{
+		"vcpus": 3,
+	}); code != http.StatusConflict {
+		t.Fatalf("hotplug of a stopped machine: want 409, got %d", code)
+	}
+
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/hot-vm/start", nil); code != http.StatusOK {
+		t.Fatalf("start: want 200, got %d", code)
+	}
+	code, result := h.do(t, http.MethodPost, "/api/v1/vms/hot-vm/hotplug", map[string]interface{}{
+		"vcpus": 4, "memory_mib": 2048,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("hotplug: want 200, got %d (%v)", code, result)
+	}
+	view := result["vm"].(map[string]interface{})
+	if view["vcpus"] != float64(4) || view["memory_mib"] != float64(2048) {
+		t.Fatalf("the machine did not grow: %v", view)
+	}
+
+	// Beyond the ceiling, or downwards, is refused with a reason.
+	if code, body := h.do(t, http.MethodPost, "/api/v1/vms/hot-vm/hotplug", map[string]interface{}{
+		"vcpus": 8,
+	}); code != http.StatusBadRequest {
+		t.Fatalf("above the ceiling: want 400, got %d (%v)", code, body)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/hot-vm/hotplug", map[string]interface{}{
+		"vcpus": 1,
+	}); code != http.StatusBadRequest {
+		t.Fatalf("shrinking vCPU: want 400, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/hot-vm/hotplug", map[string]interface{}{
+		"memory_mib": 512,
+	}); code != http.StatusBadRequest {
+		t.Fatalf("shrinking memory: want 400, got %d", code)
+	}
+}
+
 func TestTemplateISO(t *testing.T) {
 	h := newHarness(t, "")
 

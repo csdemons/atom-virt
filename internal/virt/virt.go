@@ -152,24 +152,26 @@ type Console struct {
 // hypervisor on every request and never persisted: the metadata store holds
 // only what the hypervisor cannot know (owner, template, description).
 type Domain struct {
-	Name        string      `json:"name"`
-	UUID        string      `json:"uuid,omitempty"`
-	State       State       `json:"state"`
-	MemoryMiB   int         `json:"memory_mib"`
-	VCPUs       int         `json:"vcpus"`
-	Persistent  bool        `json:"persistent"`
-	Autostart   bool        `json:"autostart"`
-	Disks       []Disk      `json:"disks,omitempty"`
-	Interfaces  []Interface `json:"interfaces,omitempty"`
-	ISO         string      `json:"iso,omitempty"`
-	Firmware    string      `json:"firmware,omitempty"`
-	SecureBoot  bool        `json:"secure_boot,omitempty"`
-	TPM         bool        `json:"tpm,omitempty"`
-	PinCPUs     string      `json:"pin_cpus,omitempty"`
-	HugePages   bool        `json:"hugepages,omitempty"`
-	NUMANode    string      `json:"numa_node,omitempty"`
-	HostDevices []string    `json:"hostdevices,omitempty"`
-	Console     *Console    `json:"console,omitempty"`
+	Name         string      `json:"name"`
+	UUID         string      `json:"uuid,omitempty"`
+	State        State       `json:"state"`
+	MemoryMiB    int         `json:"memory_mib"`
+	VCPUs        int         `json:"vcpus"`
+	MaxVCPUs     int         `json:"max_vcpus,omitempty"`
+	MaxMemoryMiB int         `json:"max_memory_mib,omitempty"`
+	Persistent   bool        `json:"persistent"`
+	Autostart    bool        `json:"autostart"`
+	Disks        []Disk      `json:"disks,omitempty"`
+	Interfaces   []Interface `json:"interfaces,omitempty"`
+	ISO          string      `json:"iso,omitempty"`
+	Firmware     string      `json:"firmware,omitempty"`
+	SecureBoot   bool        `json:"secure_boot,omitempty"`
+	TPM          bool        `json:"tpm,omitempty"`
+	PinCPUs      string      `json:"pin_cpus,omitempty"`
+	HugePages    bool        `json:"hugepages,omitempty"`
+	NUMANode     string      `json:"numa_node,omitempty"`
+	HostDevices  []string    `json:"hostdevices,omitempty"`
+	Console      *Console    `json:"console,omitempty"`
 }
 
 // Snapshot is a named restore point of a domain.
@@ -196,18 +198,23 @@ type SnapshotSpec struct {
 // the disk (an overlay on BaseImage) and for defining the domain; whether it is
 // started afterwards is the caller's decision.
 type Spec struct {
-	Name        string
-	MemoryMiB   int
-	VCPUs       int
-	BaseImage   string // backing file, must exist for the libvirt backend
-	BaseFormat  string // format of BaseImage; empty means qcow2
-	DiskPath    string // overlay to create
-	DiskFormat  string // qcow2
-	DiskSizeGiB int    // virtual size of the overlay
-	Bridge      string // host bridge to attach to
-	Network     string // libvirt network to attach to; wins over Bridge
-	MAC         string // empty means "let the backend generate one"
-	ISO         string // optional installation ISO, attached as a CD-ROM
+	Name      string
+	MemoryMiB int
+	VCPUs     int
+	// MaxVCPUs and MaxMemoryMiB declare how far a running guest may grow. They
+	// are fixed when the machine is defined, so hot-plug only works within this
+	// headroom; zero means "the same as the requested size".
+	MaxVCPUs     int
+	MaxMemoryMiB int
+	BaseImage    string // backing file, must exist for the libvirt backend
+	BaseFormat   string // format of BaseImage; empty means qcow2
+	DiskPath     string // overlay to create
+	DiskFormat   string // qcow2
+	DiskSizeGiB  int    // virtual size of the overlay
+	Bridge       string // host bridge to attach to
+	Network      string // libvirt network to attach to; wins over Bridge
+	MAC          string // empty means "let the backend generate one"
+	ISO          string // optional installation ISO, attached as a CD-ROM
 	// Firmware selects BIOS or UEFI. Empty means BIOS. SecureBoot implies EFI
 	// and adds SMM, without which OVMF refuses to enforce signatures. TPM adds
 	// an emulated TPM 2.0 device backed by swtpm.
@@ -415,6 +422,11 @@ type Backend interface {
 	// it off for machines it manages, because the ordered boot sequence lives in
 	// the panel; leaving both on would start a machine twice.
 	SetAutostart(ctx context.Context, name string, on bool) error
+
+	// SetResources changes vCPU count and memory of a machine without a reboot.
+	// It only works upwards and only within the MaxVCPUs/MaxMemoryMiB declared at
+	// define time; the returned domain reflects what actually took effect.
+	SetResources(ctx context.Context, name string, vcpus, memoryMiB int) (Domain, error)
 
 	// Start boots a defined domain.
 	Start(ctx context.Context, name string) error

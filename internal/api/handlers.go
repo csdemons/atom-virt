@@ -31,6 +31,9 @@ type vmView struct {
 	Console    *virt.Console    `json:"console,omitempty"`
 	// HostDevices are PCI addresses passed through to this machine.
 	HostDevices []string `json:"hostdevices,omitempty"`
+	// MaxVCPUs and MaxMemoryMiB are the hot-plug ceilings declared at creation.
+	MaxVCPUs     int `json:"max_vcpus,omitempty"`
+	MaxMemoryMiB int `json:"max_memory_mib,omitempty"`
 	// Autostart comes from store.VM (the panel's boot policy), not from here:
 	// redefining the field would shadow it and always report false.
 	Managed bool `json:"managed"`
@@ -54,6 +57,8 @@ func mergeView(meta store.VM, d *virt.Domain) vmView {
 	v.NUMANode = d.NUMANode
 	v.Console = d.Console
 	v.HostDevices = d.HostDevices
+	v.MaxVCPUs = d.MaxVCPUs
+	v.MaxMemoryMiB = d.MaxMemoryMiB
 	// Autostart is deliberately NOT taken from the domain: the panel owns the
 	// boot policy and keeps libvirt's own flag off, so the stored value is the
 	// true one.
@@ -166,6 +171,8 @@ func (s *Server) routeVMs(w http.ResponseWriter, r *http.Request, seg []string) 
 			s.handleBackupVM(w, r, name)
 		case "autostart":
 			s.handleVMAutostart(w, r, name)
+		case "hotplug":
+			s.handleHotplug(w, r, name)
 		case "resize":
 			s.handleResizeVM(w, r, name)
 		case "console":
@@ -403,25 +410,28 @@ func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 		firmware = virt.FirmwareBIOS
 	}
 
+	maxVCPUs, maxMemoryMiB := headroom(vcpus, mem)
 	spec := virt.Spec{
-		Name:        req.Name,
-		MemoryMiB:   mem,
-		VCPUs:       vcpus,
-		BaseImage:   tpl.BaseImage,
-		BaseFormat:  format,
-		DiskPath:    filepath.Join(dsCfg.Path, req.Name+".qcow2"),
-		DiskFormat:  "qcow2",
-		DiskSizeGiB: diskGiB,
-		Network:     network,
-		Bridge:      req.Bridge,
-		ISO:         tpl.ISO,
-		Firmware:    firmware,
-		SecureBoot:  tpl.SecureBoot,
-		TPM:         tpl.TPM,
-		PinCPUs:     tpl.PinCPUs,
-		HugePages:   tpl.HugePages,
-		NUMANode:    tpl.NUMANode,
-		HostDevices: req.PCI,
+		Name:         req.Name,
+		MemoryMiB:    mem,
+		VCPUs:        vcpus,
+		BaseImage:    tpl.BaseImage,
+		BaseFormat:   format,
+		DiskPath:     filepath.Join(dsCfg.Path, req.Name+".qcow2"),
+		DiskFormat:   "qcow2",
+		DiskSizeGiB:  diskGiB,
+		Network:      network,
+		Bridge:       req.Bridge,
+		ISO:          tpl.ISO,
+		Firmware:     firmware,
+		SecureBoot:   tpl.SecureBoot,
+		TPM:          tpl.TPM,
+		PinCPUs:      tpl.PinCPUs,
+		HugePages:    tpl.HugePages,
+		NUMANode:     tpl.NUMANode,
+		HostDevices:  req.PCI,
+		MaxVCPUs:     maxVCPUs,
+		MaxMemoryMiB: maxMemoryMiB,
 	}
 	if err := s.validatePCI(r.Context(), req.PCI, req.Name); err != nil {
 		s.fail(w, err)

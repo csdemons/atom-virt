@@ -218,6 +218,29 @@ func TestBuildDomainXMLSkipsBadAddress(t *testing.T) {
 	}
 }
 
+func TestBuildDomainXMLHotplugHeadroom(t *testing.T) {
+	spec := baseSpec()
+	spec.VCPUs = 2
+	spec.MaxVCPUs = 8
+	spec.MemoryMiB = 2048
+	spec.MaxMemoryMiB = 8192
+	xml := buildDomainXML(spec)
+
+	if !strings.Contains(xml, "<vcpu placement='static' current='2'>8</vcpu>") {
+		t.Fatalf("the vcpu ceiling is missing:\n%s", xml)
+	}
+	if !strings.Contains(xml, "<maxMemory slots='16' unit='MiB'>8192</maxMemory>") {
+		t.Fatalf("the memory ceiling is missing:\n%s", xml)
+	}
+
+	// Without headroom nothing extra is emitted: a machine must not advertise
+	// hot-plug it cannot do.
+	plain := buildDomainXML(baseSpec())
+	if strings.Contains(plain, "maxMemory") || strings.Contains(plain, "current=") {
+		t.Fatalf("a machine without headroom must not advertise hot-plug:\n%s", plain)
+	}
+}
+
 func TestBuildDomainXMLBootOrder(t *testing.T) {
 	spec := baseSpec()
 	spec.ISO = "/srv/iso/debian.iso"

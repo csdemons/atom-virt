@@ -108,12 +108,14 @@ func (b *Backend) Create(ctx context.Context, spec virt.Spec) (virt.Domain, erro
 		mac = randomMAC()
 	}
 	d := &virt.Domain{
-		Name:       spec.Name,
-		UUID:       randomUUID(),
-		State:      virt.StateShutoff,
-		MemoryMiB:  spec.MemoryMiB,
-		VCPUs:      spec.VCPUs,
-		Persistent: true,
+		Name:         spec.Name,
+		UUID:         randomUUID(),
+		State:        virt.StateShutoff,
+		MemoryMiB:    spec.MemoryMiB,
+		VCPUs:        spec.VCPUs,
+		MaxVCPUs:     spec.MaxVCPUs,
+		MaxMemoryMiB: spec.MaxMemoryMiB,
+		Persistent:   true,
 		Disks: []virt.Disk{{
 			Target: "vda",
 			Path:   spec.DiskPath,
@@ -134,6 +136,43 @@ func (b *Backend) Create(ctx context.Context, spec virt.Spec) (virt.Domain, erro
 }
 
 // DefineExisting implements virt.Backend.
+// SetResources changes vCPU and memory of a running machine, mirroring what
+// libvirt's live+config flags do. It refuses to shrink: vCPU unplug needs guest
+// cooperation, and silently pretending would be worse than saying no.
+func (b *Backend) SetResources(ctx context.Context, name string, vcpus, memoryMiB int) (virt.Domain, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	d, ok := b.domains[name]
+	if !ok {
+		return virt.Domain{}, fmt.Errorf("%w: %s", virt.ErrNotFound, name)
+	}
+	if d.State != virt.StateRunning {
+		return virt.Domain{}, fmt.Errorf("%w: machine must be running", virt.ErrInvalidState)
+	}
+	maxVCPUs := d.MaxVCPUs
+	if maxVCPUs == 0 {
+		maxVCPUs = d.VCPUs
+	}
+	if vcpus > maxVCPUs {
+		return virt.Domain{}, fmt.Errorf("%w: потолок vCPU для этой машины — %d", virt.ErrInvalid, maxVCPUs)
+	}
+	if vcpus > d.VCPUs {
+		d.VCPUs = vcpus
+	}
+	maxMemory := d.MaxMemoryMiB
+	if maxMemory == 0 {
+		maxMemory = d.MemoryMiB
+	}
+	if memoryMiB > maxMemory {
+		return virt.Domain{}, fmt.Errorf("%w: потолок памяти для этой машины — %d МиБ", virt.ErrInvalid, maxMemory)
+	}
+	if memoryMiB > d.MemoryMiB {
+		d.MemoryMiB = memoryMiB
+	}
+	return *d, nil
+}
+
 // SetAutostart records the libvirt flag. The fake keeps it so a test can prove
 // the panel switched it off when it took over the boot sequence.
 func (b *Backend) SetAutostart(ctx context.Context, name string, on bool) error {
@@ -179,6 +218,8 @@ func (b *Backend) Update(ctx context.Context, spec virt.Spec) (virt.Domain, erro
 
 	cur.MemoryMiB = spec.MemoryMiB
 	cur.VCPUs = spec.VCPUs
+	cur.MaxVCPUs = spec.MaxVCPUs
+	cur.MaxMemoryMiB = spec.MaxMemoryMiB
 	cur.Disks = disks
 	cur.Interfaces = ifaces
 	cur.HostDevices = spec.HostDevices

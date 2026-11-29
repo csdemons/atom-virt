@@ -28,6 +28,11 @@ func buildDomainXML(spec virt.Spec) string {
 	fmt.Fprintf(&b, "  <name>%s</name>\n", esc(spec.Name))
 	fmt.Fprintf(&b, "  <memory unit='MiB'>%d</memory>\n", spec.MemoryMiB)
 	fmt.Fprintf(&b, "  <currentMemory unit='MiB'>%d</currentMemory>\n", spec.MemoryMiB)
+	if spec.MaxMemoryMiB > spec.MemoryMiB {
+		// The ceiling for hot-plug. It reserves nothing by itself, but without it
+		// libvirt refuses to grow a running guest.
+		fmt.Fprintf(&b, "  <maxMemory slots='16' unit='MiB'>%d</maxMemory>\n", spec.MaxMemoryMiB)
+	}
 	if spec.HugePages {
 		// The host must have hugepages reserved; without them the domain fails
 		// to start rather than silently using normal pages.
@@ -42,6 +47,10 @@ func buildDomainXML(spec virt.Spec) string {
 	}
 	if len(pinned) > 0 {
 		fmt.Fprintf(&b, "  <vcpu placement='static' cpuset='%s'>%d</vcpu>\n", esc(virt.CPUSetString(pinned)), spec.VCPUs)
+	} else if spec.MaxVCPUs > spec.VCPUs {
+		// current is what the guest starts with; the element text is the ceiling
+		// QEMU may hot-add up to.
+		fmt.Fprintf(&b, "  <vcpu placement='static' current='%d'>%d</vcpu>\n", spec.VCPUs, spec.MaxVCPUs)
 	} else {
 		fmt.Fprintf(&b, "  <vcpu placement='static'>%d</vcpu>\n", spec.VCPUs)
 	}

@@ -448,12 +448,25 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request, fil
 	}
 	target := targets[0]
 
+	// The primary card may have been attached to a bridge rather than a libvirt
+	// network. Restoring it as "default" would silently move the machine to
+	// another segment, so the bridge travels through meta and wins unless the
+	// operator explicitly asked for a network.
 	network := req.Network
-	if network == "" {
+	bridge := ""
+	if len(meta.NICs) > 0 && network == "" {
+		network = meta.NICs[0].Network
+		bridge = meta.NICs[0].Bridge
+	}
+	if network == "" && bridge == "" {
 		network = meta.Network
 	}
-	if network == "" {
+	if network == "" && bridge == "" {
 		network = "default"
+	}
+	if bridge != "" {
+		// A libvirt interface is either a bridge or a network, not both.
+		network = ""
 	}
 
 	spec := virt.Spec{
@@ -463,6 +476,7 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request, fil
 		DiskPath:   target,
 		DiskFormat: "qcow2",
 		Network:    network,
+		Bridge:     bridge,
 		Firmware:   meta.Firmware,
 		SecureBoot: meta.SecureBoot,
 		TPM:        meta.TPM,

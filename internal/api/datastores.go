@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 
 	"atom-virt/internal/helper"
@@ -99,10 +100,11 @@ func (s *Server) helperAvailable() bool {
 	return s.helper != nil && s.helper.Available()
 }
 
-// attachDatastore attaches through the manager, or through the privileged
-// helper when the panel itself may not run iscsiadm and mount.
+// attachDatastore attaches through the privileged helper when it is running,
+// and otherwise through the manager - which only works for a service that has
+// real root, not merely CAP_NET_ADMIN.
 func (s *Server) attachDatastore(ctx context.Context, cfg storage.Config) (storage.Status, error) {
-	if cfg.Kind == storage.KindISCSI && !s.cfg.Privileged && s.helperAvailable() {
+	if cfg.Kind == storage.KindISCSI && s.helperAvailable() {
 		mount := cfg.Path
 		if mount == "" {
 			mount = storage.DefaultMountPoint(s.cfg.DataDir, cfg.Name)
@@ -119,12 +121,15 @@ func (s *Server) attachDatastore(ctx context.Context, cfg storage.Config) (stora
 		// The helper did the privileged part; the manager just reports state.
 		return s.ds.Status(ctx, cfg), nil
 	}
+	if cfg.Kind == storage.KindISCSI && !s.cfg.Privileged {
+		return storage.Status{}, fmt.Errorf("%w: подключение iSCSI требует помощника или root", storage.ErrInvalid)
+	}
 	return s.ds.Attach(ctx, cfg)
 }
 
 // detachDatastore is the counterpart: umount and logout need root as well.
 func (s *Server) detachDatastore(ctx context.Context, cfg storage.Config) error {
-	if cfg.Kind == storage.KindISCSI && !s.cfg.Privileged && s.helperAvailable() {
+	if cfg.Kind == storage.KindISCSI && s.helperAvailable() {
 		return s.helper.Call(ctx, helper.Request{
 			Op:     helper.OpISCSIDetach,
 			Portal: cfg.Portal,

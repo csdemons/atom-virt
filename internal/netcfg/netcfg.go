@@ -127,8 +127,12 @@ type Manager struct {
 	window   time.Duration
 	now      func() time.Time
 	applying bool
-	pending  *Transaction
-	objects  []Request
+	// rollingBack keeps the transaction busy until the undo commands have run.
+	// Releasing it earlier let the next change start while the host was still
+	// being put back together.
+	rollingBack bool
+	pending     *Transaction
+	objects     []Request
 }
 
 var nameRE = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,15}$`)
@@ -190,7 +194,7 @@ func (m *Manager) Plan(ctx context.Context, req Request) (Plan, error) {
 // Apply runs the plan and starts the confirmation window.
 func (m *Manager) Apply(ctx context.Context, req Request) (Transaction, error) {
 	m.mu.Lock()
-	if m.pending != nil || m.applying {
+	if m.pending != nil || m.applying || m.rollingBack {
 		m.mu.Unlock()
 		return Transaction{}, ErrBusy
 	}
@@ -264,6 +268,11 @@ func (m *Manager) Confirm(ctx context.Context, id string) (Transaction, error) {
 	if m.pending == nil || m.pending.ID != id {
 		return Transaction{}, ErrNotFound
 	}
+	// A confirmation that arrives while the undo is running would persist a
+	// change that is being removed.
+	if m.rollingBack {
+		return Transaction{}, ErrBusy
+	}
 	tx := *m.pending
 	m.objects = upsert(m.objects, tx.Request)
 	if err := m.save(); err != nil {
@@ -281,23 +290,44 @@ func (m *Manager) Confirm(ctx context.Context, id string) (Transaction, error) {
 }
 
 // Rollback undoes the change immediately.
+//
+// The transaction stays visible until the undo commands have actually run: the
+// guard timer and the panel both call this, and releasing early let a new
+// change start while the host was half reverted.
 func (m *Manager) Rollback(ctx context.Context, id string) (Transaction, error) {
 	m.mu.Lock()
 	if m.pending == nil || m.pending.ID != id {
 		m.mu.Unlock()
 		return Transaction{}, ErrNotFound
 	}
+	if m.rollingBack {
+		m.mu.Unlock()
+		return Transaction{}, ErrBusy
+	}
+	m.rollingBack = true
 	tx := *m.pending
-	m.pending = nil
 	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		m.rollingBack = false
+		m.mu.Unlock()
+	}()
 
 	ifaces, err := m.Interfaces(ctx)
 	if err != nil {
 		ifaces = nil
 	}
 	m.undoAll(ctx, tx, ifaces)
-	tx.State = StateRolledBack
+
+	m.mu.Lock()
+	if m.pending != nil && m.pending.ID == id {
+		m.pending = nil
+	}
+	m.mu.Unlock()
 	m.clearPending()
+
+	tx.State = StateRolledBack
 	return tx, nil
 }
 

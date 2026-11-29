@@ -47,13 +47,16 @@ func (s *Server) verifyArchive(ctx context.Context, file string) (backup.Verific
 	meta := payload.Meta
 	disk := payload.Disks[0]
 
-	// Structural check: qemu-img reads the whole image and reports corruption.
-	if out, err := s.backupRun.Run(ctx, qemuImgPath(), "check", disk); err != nil {
-		result.Message = "qemu-img check: " + strings.TrimSpace(string(out))
-		if result.Message == "qemu-img check: " {
-			result.Message = "qemu-img check: " + err.Error()
+	// Structural check on every disk: a backup with two disks is only good if
+	// both of them open. Checking the first one and calling it a day was a hole.
+	for i, path := range payload.Disks {
+		if out, err := s.backupRun.Run(ctx, qemuImgPath(), "check", path); err != nil {
+			result.Message = fmt.Sprintf("qemu-img check, диск %d: %s", i, strings.TrimSpace(string(out)))
+			if result.Message == fmt.Sprintf("qemu-img check, диск %d: ", i) {
+				result.Message = fmt.Sprintf("qemu-img check, диск %d: %v", i, err)
+			}
+			return result, nil
 		}
-		return result, nil
 	}
 
 	name := fmt.Sprintf("verify-%d", time.Now().UnixNano())
@@ -106,9 +109,10 @@ func (s *Server) verifyArchive(ctx context.Context, file string) (backup.Verific
 		return result, nil
 	}
 
-	// A running domain is not a booted operating system. If the guest runs the
-	// agent, wait for its answer; without one we can only claim that the
-	// hypervisor started the machine.
+	// A running domain is not a booted operating system. The guest agent is the
+	// only proof that an OS actually came up, so a copy that starts but never
+	// answers is NOT a verified copy - it is "started, unconfirmed".
+	result.Started = true
 	responded := false
 	if ag, ok := s.hv.(virt.Agenter); ok && s.verifyBootWait > 0 {
 		deadline := time.Now().Add(s.verifyBootWait)
@@ -125,12 +129,12 @@ func (s *Server) verifyArchive(ctx context.Context, file string) (backup.Verific
 		}
 	}
 
-	result.OK = true
 	result.GuestResponded = responded
+	result.OK = responded
 	if responded {
 		result.Message = "восстановлена, гость ответил по агенту"
 	} else {
-		result.Message = "восстановлена и запущена; ответа гостевой ОС нет " +
+		result.Message = "машина стартовала, но ОС не подтвердила загрузку " +
 			"(qemu-guest-agent не установлен или не успел за " + s.verifyBootWait.String() + ")"
 	}
 	return result, nil
@@ -177,6 +181,7 @@ func (s *Server) handleVerifyBackup(w http.ResponseWriter, r *http.Request, file
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"file":            file,
 		"ok":              result.OK,
+		"started":         result.Started,
 		"message":         result.Message,
 		"at":              result.At,
 		"guest_responded": result.GuestResponded,

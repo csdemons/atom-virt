@@ -170,6 +170,48 @@ func TestRollbackRecordExistsBeforeCommands(t *testing.T) {
 	}
 }
 
+// TestRollbackHoldsTheTransaction covers the window the review found: while the
+// undo commands run, the change must stay busy, otherwise a second change can
+// start on a host that is being put back together.
+func TestRollbackHoldsTheTransaction(t *testing.T) {
+	ctx := context.Background()
+
+	var m *Manager
+	var applyErr error
+	started := make(chan struct{})
+	run := &fakeRunner{respond: func(name string, args []string) (string, error) {
+		// During the undo, try to apply another change.
+		if name == "ip" && len(args) > 0 && args[0] == "link" && len(args) > 2 && args[1] == "del" {
+			select {
+			case <-started:
+			default:
+				close(started)
+				_, applyErr = m.Apply(ctx, Request{Kind: KindVLAN, Parent: "eno1", VLANID: 9})
+			}
+		}
+		return "", nil
+	}}
+
+	m, _ = newTestManager(t, run, time.Minute)
+	tx, err := m.Apply(ctx, Request{Kind: KindBridge, Name: "br20", Ports: []string{"eno2"}})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if _, err := m.Rollback(ctx, tx.ID); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if applyErr == nil {
+		t.Fatal("a change started while the rollback was still running")
+	}
+	if !errors.Is(applyErr, ErrBusy) {
+		t.Fatalf("want ErrBusy, got %v", applyErr)
+	}
+	// After the rollback the manager accepts work again.
+	if _, err := m.Apply(ctx, Request{Kind: KindVLAN, Parent: "eno1", VLANID: 10}); err != nil {
+		t.Fatalf("apply after rollback: %v", err)
+	}
+}
+
 func TestInterfaces(t *testing.T) {
 	m, _ := newTestManager(t, &fakeRunner{}, time.Minute)
 	ifaces, err := m.Interfaces(context.Background())

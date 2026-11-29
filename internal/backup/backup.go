@@ -95,6 +95,9 @@ type Verification struct {
 	// GuestResponded separates "the hypervisor started it" from "an operating
 	// system is actually running": only the guest agent can prove the latter.
 	GuestResponded bool `json:"guest_responded"`
+	// Started says the machine booted far enough to be running. A copy that
+	// started but never answered is not a verified copy.
+	Started bool `json:"started"`
 }
 
 // Index maps an archive file name to its last verification.

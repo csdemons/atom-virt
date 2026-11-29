@@ -2087,6 +2087,44 @@ func TestTaskCancelUnknown(t *testing.T) {
 	}
 }
 
+// TestRestoreKeepsBridge pins the topology: a machine attached to a host bridge
+// must come back on that bridge, not on the default libvirt network.
+func TestRestoreKeepsBridge(t *testing.T) {
+	h := newHarness(t, "")
+	if code, body := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "br-vm", "template": "debian-12", "bridge": "br0",
+	}); code != http.StatusCreated {
+		t.Fatalf("create: want 201, got %d (%v)", code, body)
+	}
+	code, archive := h.do(t, http.MethodPost, "/api/v1/vms/br-vm/backup", nil)
+	if code != http.StatusCreated {
+		t.Fatalf("backup: want 201, got %d", code)
+	}
+	file, _ := archive["file"].(string)
+
+	code, restored := h.do(t, http.MethodPost, "/api/v1/backups/"+file+"/restore", map[string]interface{}{
+		"name": "br-copy",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("restore: want 201, got %d (%v)", code, restored)
+	}
+	view := restored
+	if inner, ok := restored["vm"].(map[string]interface{}); ok {
+		view = inner
+	}
+	nics, _ := view["interfaces"].([]interface{})
+	if len(nics) != 1 {
+		t.Fatalf("expected one NIC, got %v", view["interfaces"])
+	}
+	nic := nics[0].(map[string]interface{})
+	if nic["bridge"] != "br0" {
+		t.Fatalf("the bridge was lost in the round trip: %v", nic)
+	}
+	if network, _ := nic["network"].(string); network != "" {
+		t.Fatalf("the machine came back on network %q instead of the bridge", network)
+	}
+}
+
 func TestTemplateISO(t *testing.T) {
 	h := newHarness(t, "")
 

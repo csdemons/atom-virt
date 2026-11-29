@@ -10,24 +10,53 @@ import (
 func TestHostShuttingDown(t *testing.T) {
 	ctx := context.Background()
 
-	// shutdown.target active: the machine is going down.
-	running := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+	// The real reboot case: units are stopped before shutdown.target exists, but
+	// the system already reports "stopping".
+	stopping := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "systemctl" && len(args) > 0 && args[0] == "is-system-running" {
+			return []byte("stopping\n"), nil
+		}
+		return nil, errors.New("inactive")
+	}
+	if !HostShuttingDown(ctx, stopping) {
+		t.Fatal("is-system-running=stopping means the host is going down")
+	}
+
+	// A queued shutdown job counts too, because the target is not active yet.
+	queued := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "systemctl" && len(args) > 0 && args[0] == "list-jobs" {
+			return []byte("12 shutdown.target start waiting\n1 graphical.target start waiting\n"), nil
+		}
+		return nil, errors.New("inactive")
+	}
+	if !HostShuttingDown(ctx, queued) {
+		t.Fatal("a queued shutdown job means the host is going down")
+	}
+
+	// Only the service is being restarted: the system runs and no shutdown job is
+	// queued.
+	restart := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		switch {
+		case name == "systemctl" && len(args) > 0 && args[0] == "is-system-running":
+			return []byte("running\n"), nil
+		case name == "systemctl" && len(args) > 0 && args[0] == "list-jobs":
+			return []byte("5 atom-virt.service start running\n"), nil
+		}
+		return nil, errors.New("inactive")
+	}
+	if HostShuttingDown(ctx, restart) {
+		t.Fatal("a unit restart must not look like a host shutdown")
+	}
+
+	// Last resort still works.
+	active := func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		if name == "systemctl" && args[len(args)-1] == "shutdown.target" {
 			return []byte("active\n"), nil
 		}
-		return nil, nil
-	}
-	if !HostShuttingDown(ctx, running) {
-		t.Fatal("an active shutdown.target means the host is going down")
-	}
-
-	// Only the service is being restarted: shutdown.target is not active and
-	// systemctl exits non-zero.
-	inactive := func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		return nil, errors.New("inactive")
 	}
-	if HostShuttingDown(ctx, inactive) {
-		t.Fatal("a unit restart must not look like a host shutdown")
+	if !HostShuttingDown(ctx, active) {
+		t.Fatal("an active shutdown.target means the host is going down")
 	}
 
 	if HostShuttingDown(ctx, nil) {

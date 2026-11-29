@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	lv "libvirt.org/go/libvirt"
@@ -64,11 +65,15 @@ func New(uri, accel string) (virt.Backend, error) {
 	if qemuImg == "" {
 		qemuImg = "qemu-img"
 	}
+	domainType := domainTypeFor(accel)
+	if domainType != "kvm" && strings.EqualFold(strings.TrimSpace(accel), "auto") {
+		log.Printf("KVM недоступен (нет vmx/svm или /dev/kvm не отвечает): домены будут эмулироваться, это медленно")
+	}
 	return &Backend{
 		conn:       conn,
 		uri:        uri,
 		qemuImg:    qemuImg,
-		domainType: domainTypeFor(accel),
+		domainType: domainType,
 		cpuPrev:    make(map[string]uint64),
 	}, nil
 }
@@ -81,11 +86,33 @@ func domainTypeFor(accel string) string {
 	case "kvm":
 		return "kvm"
 	}
-	if _, err := os.Stat("/dev/kvm"); err == nil {
+	if kvmUsable() {
 		return "kvm"
 	}
 	return "qemu"
 }
+
+// kvmUsable reports whether hardware acceleration will actually work.
+//
+// The device node is not enough: inside a nested VM without CPU virtualization
+// flags /dev/kvm exists and the ioctl fails, which is exactly the WSL2 case.
+// virt-host-validate calls this "Only emulated CPUs are available".
+func kvmUsable() bool {
+	f, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	// KVM_GET_API_VERSION returns 12. Any error means KVM cannot run guests.
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), kvmGetAPIVersion, 0); errno != 0 {
+		return false
+	}
+	return true
+}
+
+// kvmGetAPIVersion is KVM_GET_API_VERSION from linux/kvm.h.
+const kvmGetAPIVersion = 0xAE00
 
 // Name implements virt.Backend.
 func (b *Backend) Name() string { return "libvirt" }

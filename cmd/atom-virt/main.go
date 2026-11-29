@@ -45,6 +45,7 @@ func main() {
 		dataDir    = flag.String("data", "./data", "directory for metadata and disk images")
 		backend    = flag.String("backend", "auto", "hypervisor backend: auto, fake or libvirt")
 		libvirtURI = flag.String("libvirt-uri", "qemu:///system", "libvirt connection URI")
+		accel      = flag.String("accel", "auto", "domain acceleration: auto (KVM when /dev/kvm exists), kvm, tcg")
 		token      = flag.String("token", os.Getenv("ATOM_VIRT_TOKEN"), "bearer token the API requires; empty disables authentication")
 		shutdownTO = flag.Duration("shutdown-timeout", 60*time.Second, "how long to wait for a guest to power off")
 		netWindow  = flag.Duration("net-window", 2*time.Minute, "how long a host network change waits for confirmation before rolling back")
@@ -82,7 +83,7 @@ func main() {
 	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
 	log.SetPrefix("atom-virt: ")
 
-	hv, err := selectBackend(*backend, *libvirtURI)
+	hv, err := selectBackend(*backend, *libvirtURI, *accel)
 	if err != nil {
 		log.Fatalf("hypervisor: %v", err)
 	}
@@ -386,15 +387,15 @@ func attachDatastores(st *store.Store, dsm *storage.Manager) {
 	}
 }
 
-func selectBackend(name, uri string) (virt.Backend, error) {
+func selectBackend(name, uri, accel string) (virt.Backend, error) {
 	switch name {
 	case "fake":
 		log.Printf("using the in-memory fake backend")
 		return fake.New(), nil
 	case "libvirt":
-		return libvirt.New(uri)
+		return libvirt.New(uri, accel)
 	case "auto":
-		b, err := libvirt.New(uri)
+		b, err := libvirt.New(uri, accel)
 		if err == nil {
 			log.Printf("using libvirt at %s", uri)
 			return b, nil

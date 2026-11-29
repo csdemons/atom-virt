@@ -293,7 +293,82 @@ WantedBy=timers.target
 возвращает предыдущую версию. Данные в `/var/lib/atom-virt` обновление не трогает:
 схема `state.json` мигрирует автоматически и только вперёд.
 
-## 9. Проверка после установки
+## 10. Проверка на WSL2 (без отдельного сервера)
+
+WSL2 — обычный Linux с systemd, поэтому на нём можно проверить **настоящий** бэкенд libvirt,
+а не только fake. Два условия: systemd и ускорение.
+
+### Подготовка
+
+```powershell
+# C:\Users\<вы>\.wslconfig
+[wsl2]
+nestedVirtualization=true
+```
+
+```sh
+# /etc/wsl.conf
+[boot]
+systemd=true
+```
+
+```powershell
+wsl --shutdown
+wsl
+```
+
+```sh
+sudo apt update
+sudo apt install -y build-essential pkg-config libvirt-dev libvirt-daemon-system \
+     qemu-system-x86 qemu-utils ovmf swtpm ldap-utils
+sudo systemctl enable --now libvirtd
+sudo usermod -aG libvirt,kvm "$USER"    # затем заново войти в WSL
+virt-host-validate qemu
+ls -l /dev/kvm
+```
+
+**Если `/dev/kvm` есть** — всё как на настоящем хосте, домены идут с `type='kvm'`.
+
+**Если его нет** (вложенная виртуализация выключена) — QEMU умеет только эмуляцию.
+До `v1.15.0` панель в этом случае падала на определении домена, потому что XML был жёстко
+`type='kvm'`. Теперь есть выбор:
+
+```sh
+atom-virt -backend libvirt -accel tcg ...
+```
+
+`-accel auto` (по умолчанию) берёт KVM, если `/dev/kvm` существует, иначе TCG.
+
+### Что реально проверяется в WSL
+
+- сборка и установка `.deb`, юнит, первый запуск, пароль администратора;
+- **настоящий libvirt**: создание домена, старт, стоп, ACPI-shutdown, консоль через VNC
+  в браузере, снапшоты, клон, импорт образа, горячее изменение CPU/памяти (если гость
+  поддерживает), бэкап и восстановление;
+- проверка копии: `qemu-img check`, загрузка без сети, ответ гостевого агента —
+  `apt install qemu-guest-agent` внутри гостя;
+- режим обслуживания, права, журнал задач, фоновые операции, обновление по релизам;
+- UEFI/TPM (если поставить `ovmf`/`swtpm`) и помощник NVRAM — но без BitLocker-проверки.
+
+Возьмите маленький образ, иначе TCG будет думать минутами:
+
+```sh
+wget https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86_64/alpine-virt-3.20.3-x86_64.iso
+# или cloud-образ Ubuntu/Debian и qemu-img convert в qcow2
+```
+
+### Чего в WSL не проверить
+
+- **PCI/GPU passthrough** — в WSL нет IOMMU-групп, `/sys/bus/pci/devices` не даст устройств;
+- **SAN и MPIO** — модули iSCSI/multipath в ядре WSL обычно отсутствуют;
+- **мосты, VLAN, агрегации на физических адаптерах** — сеть WSL устроена иначе, `ip link add
+  type bridge` может пройти, но настоящего трафика через него не будет;
+- **NVRAM/vTPM под BitLocker** — нечего шифровать, проверять нужно на настоящей Windows-VM;
+- поведение при выключении хоста (`reboot`, гашение гостей) — WSL не перезагружает хост.
+
+Эти пункты закрываются только на стенде с KVM и SAN.
+
+## 11. Проверка после установки
 
 ```sh
 systemctl status atom-virt

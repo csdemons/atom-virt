@@ -21,10 +21,19 @@ func esc(s string) string {
 
 // buildDomainXML renders the domain definition for a new machine.
 func buildDomainXML(spec virt.Spec) string {
+	return buildDomainXMLWithType(spec, "kvm")
+}
+
+// buildDomainXMLWithType renders the domain with an explicit libvirt domain
+// type: "kvm" for hardware acceleration, "qemu" for pure emulation.
+func buildDomainXMLWithType(spec virt.Spec, domainType string) string {
+	if domainType == "" {
+		domainType = "kvm"
+	}
 	efi := spec.Firmware == virt.FirmwareEFI || spec.SecureBoot
 
 	var b strings.Builder
-	b.WriteString("<domain type='kvm'>\n")
+	fmt.Fprintf(&b, "<domain type='%s'>\n", domainType)
 	fmt.Fprintf(&b, "  <name>%s</name>\n", esc(spec.Name))
 	fmt.Fprintf(&b, "  <memory unit='MiB'>%d</memory>\n", spec.MemoryMiB)
 	fmt.Fprintf(&b, "  <currentMemory unit='MiB'>%d</currentMemory>\n", spec.MemoryMiB)

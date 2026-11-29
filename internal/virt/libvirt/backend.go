@@ -36,6 +36,10 @@ type Backend struct {
 	conn    *lv.Connect
 	uri     string
 	qemuImg string
+	// domainType is "kvm" on a real host and "qemu" where the domain must be
+	// emulated - a nested VM without /dev/kvm, for instance. It is chosen once
+	// at startup, because it decides how every domain XML begins.
+	domainType string
 
 	// cpuPrev is the previous cumulative CPU time per domain, used to turn
 	// counters into percentages.
@@ -45,7 +49,10 @@ type Backend struct {
 
 // New connects to libvirtd. An empty uri means qemu:///system, which is the
 // system instance that owns the VMs on a KVM host.
-func New(uri string) (virt.Backend, error) {
+//
+// accel is "kvm", "tcg" or "auto": auto uses KVM when /dev/kvm is available and
+// falls back to emulation, which is what makes the panel testable inside WSL2.
+func New(uri, accel string) (virt.Backend, error) {
 	if uri == "" {
 		uri = "qemu:///system"
 	}
@@ -57,7 +64,27 @@ func New(uri string) (virt.Backend, error) {
 	if qemuImg == "" {
 		qemuImg = "qemu-img"
 	}
-	return &Backend{conn: conn, uri: uri, qemuImg: qemuImg, cpuPrev: make(map[string]uint64)}, nil
+	return &Backend{
+		conn:       conn,
+		uri:        uri,
+		qemuImg:    qemuImg,
+		domainType: domainTypeFor(accel),
+		cpuPrev:    make(map[string]uint64),
+	}, nil
+}
+
+// domainTypeFor maps the accelerator choice onto the domain type.
+func domainTypeFor(accel string) string {
+	switch strings.ToLower(strings.TrimSpace(accel)) {
+	case "tcg", "qemu":
+		return "qemu"
+	case "kvm":
+		return "kvm"
+	}
+	if _, err := os.Stat("/dev/kvm"); err == nil {
+		return "kvm"
+	}
+	return "qemu"
 }
 
 // Name implements virt.Backend.
@@ -156,7 +183,7 @@ func (b *Backend) Create(ctx context.Context, spec virt.Spec) (virt.Domain, erro
 	if err := b.createDisk(spec); err != nil {
 		return virt.Domain{}, err
 	}
-	d, err := conn.DomainDefineXML(buildDomainXML(spec))
+	d, err := conn.DomainDefineXML(buildDomainXMLWithType(spec, b.domainType))
 	if err != nil {
 		os.Remove(spec.DiskPath)
 		return virt.Domain{}, fmt.Errorf("define domain: %w", err)
@@ -249,7 +276,7 @@ func (b *Backend) Update(ctx context.Context, spec virt.Spec) (virt.Domain, erro
 	// Redefining with the whole XML is deliberate: attach/detach of single
 	// devices cannot express "this disk list, in this order", and the renderer
 	// already knows how to build it.
-	defined, err := conn.DomainDefineXML(buildDomainXML(spec))
+	defined, err := conn.DomainDefineXML(buildDomainXMLWithType(spec, b.domainType))
 	if err != nil {
 		b.mu.Unlock()
 		return virt.Domain{}, fmt.Errorf("redefine domain: %w", err)
@@ -287,7 +314,7 @@ func (b *Backend) DefineExisting(ctx context.Context, spec virt.Spec) (virt.Doma
 		return virt.Domain{}, fmt.Errorf("%w: disk %s: %v", virt.ErrInvalid, spec.DiskPath, err)
 	}
 
-	d, err := conn.DomainDefineXML(buildDomainXML(spec))
+	d, err := conn.DomainDefineXML(buildDomainXMLWithType(spec, b.domainType))
 	if err != nil {
 		return virt.Domain{}, fmt.Errorf("define domain: %w", err)
 	}
@@ -487,7 +514,7 @@ func (b *Backend) Clone(ctx context.Context, source string, spec virt.CloneSpec)
 		newSpec.VCPUs = 1
 	}
 
-	d, err := conn.DomainDefineXML(buildDomainXML(newSpec))
+	d, err := conn.DomainDefineXML(buildDomainXMLWithType(newSpec, b.domainType))
 	if err != nil {
 		os.Remove(target)
 		return virt.Domain{}, fmt.Errorf("define clone: %w", err)

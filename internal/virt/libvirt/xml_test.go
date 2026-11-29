@@ -241,6 +241,21 @@ func TestBuildDomainXMLHotplugHeadroom(t *testing.T) {
 	}
 }
 
+func TestBuildDomainXMLDomainType(t *testing.T) {
+	spec := baseSpec()
+
+	if !strings.Contains(buildDomainXMLWithType(spec, "kvm"), "<domain type='kvm'>") {
+		t.Fatal("kvm type was not rendered")
+	}
+	if !strings.Contains(buildDomainXMLWithType(spec, "qemu"), "<domain type='qemu'>") {
+		t.Fatal("qemu type was not rendered")
+	}
+	// An empty type must not produce a broken document.
+	if !strings.Contains(buildDomainXMLWithType(spec, ""), "<domain type='kvm'>") {
+		t.Fatal("an empty type must default to kvm")
+	}
+}
+
 func TestBuildDomainXMLBootOrder(t *testing.T) {
 	spec := baseSpec()
 	spec.ISO = "/srv/iso/debian.iso"

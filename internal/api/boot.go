@@ -38,7 +38,7 @@ func (s *Server) RunBootSequence(ctx context.Context) {
 
 	started := 0
 	for _, vm := range machines {
-		if !vm.Autostart {
+		if !bootEligible(vm) {
 			continue
 		}
 		if ctx.Err() != nil {

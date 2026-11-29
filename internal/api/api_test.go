@@ -2371,6 +2371,106 @@ func TestBackupKeepsUEFIAndTPMState(t *testing.T) {
 	}
 }
 
+// TestRunStrategy covers the vocabulary and the two behaviours that matter: a
+// halted machine is not started by the boot sequence, and a machine that asked
+// to be restarted after a crash is.
+func TestRunStrategy(t *testing.T) {
+	h := newHarness(t, "")
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "db-01", "template": "debian-12",
+	}); code != http.StatusCreated {
+		t.Fatalf("create: want 201, got %d", code)
+	}
+
+	code, body := h.do(t, http.MethodPut, "/api/v1/vms/db-01/runstrategy", map[string]interface{}{
+		"strategy": "rerun-on-failure",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("set strategy: want 200, got %d (%v)", code, body)
+	}
+	if body["run_strategy"] != "rerun-on-failure" {
+		t.Fatalf("strategy not stored: %v", body["run_strategy"])
+	}
+	// The old flag follows, so nothing that still reads it disagrees.
+	if body["autostart"] != true {
+		t.Fatalf("autostart did not follow the strategy: %v", body["autostart"])
+	}
+
+	if code, _ := h.do(t, http.MethodPut, "/api/v1/vms/db-01/runstrategy", map[string]interface{}{
+		"strategy": "nonsense",
+	}); code != http.StatusBadRequest {
+		t.Fatalf("unknown strategy: want 400, got %d", code)
+	}
+
+	// Halted wins over the old autostart flag; the field is omitted when false.
+	if code, body := h.do(t, http.MethodPut, "/api/v1/vms/db-01/runstrategy", map[string]interface{}{
+		"strategy": "halted",
+	}); code != http.StatusOK {
+		t.Fatalf("halted: want 200, got %d (%v)", code, body)
+	} else if on, _ := body["autostart"].(bool); on {
+		t.Fatalf("halted must clear autostart: %v", body["autostart"])
+	}
+}
+
+// TestWatchdogRestartsCrashedMachine is the point of rerun-on-failure: a guest
+// that crashes comes back, a guest that was shut down stays down.
+func TestWatchdogRestartsCrashedMachine(t *testing.T) {
+	h := newHarness(t, "")
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "app-01", "template": "debian-12",
+	}); code != http.StatusCreated {
+		t.Fatalf("create: want 201, got %d", code)
+	}
+	h.do(t, http.MethodPut, "/api/v1/vms/app-01/runstrategy", map[string]interface{}{
+		"strategy": "rerun-on-failure",
+	})
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/app-01/start", nil); code != http.StatusOK {
+		t.Fatalf("start: want 200, got %d", code)
+	}
+
+	// Simulate a crash, then let the watchdog look.
+	if err := h.hv.SetState("app-01", virt.StateCrashed); err != nil {
+		t.Fatalf("simulate crash: %v", err)
+	}
+	h.api.WatchOnce(context.Background())
+	if d, err := h.hv.Get(context.Background(), "app-01"); err != nil || d.State != virt.StateRunning {
+		t.Fatalf("the watchdog did not restart the machine: %v %v", d.State, err)
+	}
+
+	// A clean shutdown is a decision, not a failure.
+	h.do(t, http.MethodPost, "/api/v1/vms/app-01/stop", nil)
+	h.api.WatchOnce(context.Background())
+	if d, err := h.hv.Get(context.Background(), "app-01"); err != nil || d.State == virt.StateRunning {
+		t.Fatalf("the watchdog restarted a deliberately stopped machine: %v %v", d.State, err)
+	}
+}
+
+// TestMemoryStatusShowsBootAndCurrent pins the three numbers: configured, booted
+// and current. After a hot-add the guest has more than it booted with.
+func TestMemoryStatusShowsBootAndCurrent(t *testing.T) {
+	h := newHarness(t, "")
+	h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "mem-01", "template": "debian-12",
+	})
+	h.do(t, http.MethodPost, "/api/v1/vms/mem-01/start", nil)
+
+	_, vm := h.do(t, http.MethodGet, "/api/v1/vms/mem-01", nil)
+	if vm["memory_at_boot_mib"] != float64(1024) {
+		t.Fatalf("boot memory not recorded: %v", vm["memory_at_boot_mib"])
+	}
+
+	h.do(t, http.MethodPost, "/api/v1/vms/mem-01/hotplug", map[string]interface{}{
+		"memory_mib": 2048,
+	})
+	_, vm = h.do(t, http.MethodGet, "/api/v1/vms/mem-01", nil)
+	if vm["memory_current_mib"] != float64(2048) {
+		t.Fatalf("current memory not shown: %v", vm["memory_current_mib"])
+	}
+	if vm["memory_at_boot_mib"] != float64(1024) {
+		t.Fatalf("boot memory changed by a hot-add: %v", vm["memory_at_boot_mib"])
+	}
+}
+
 func TestTemplateISO(t *testing.T) {
 	h := newHarness(t, "")
 

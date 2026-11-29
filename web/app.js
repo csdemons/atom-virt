@@ -102,6 +102,7 @@ function renderVMs() {
       }
       if (write) {
         actions.append(el("button", { class: "small ghost", text: "Ресурсы", onclick: () => hotplugVM(vm) }));
+        actions.append(runStrategySelect(vm));
       }
       if (write) {
         actions.append(el("button", { class: "small ghost", text: "Изменить", onclick: () => openEditVM(vm) }));
@@ -1462,6 +1463,37 @@ async function hotplugVM(vm) {
   } catch (e) {
     toast(e.message, true);
   }
+}
+
+// runStrategySelect is the quick switch for what the panel may do on its own:
+// nothing, start with the host, or restart after a crash.
+function runStrategySelect(vm) {
+  const options = [
+    ["manual", "вручную"],
+    ["always", "всегда"],
+    ["once", "при загрузке"],
+    ["halted", "не запускать"],
+    ["rerun-on-failure", "перезапуск при сбое"],
+  ];
+  const select = el("select", { class: "small", title: "стратегия запуска" });
+  for (const [value, label] of options) {
+    select.append(el("option", { value, text: label }));
+  }
+  select.value = vm.run_strategy || "manual";
+  select.onchange = async () => {
+    try {
+      await api("/vms/" + encodeURIComponent(vm.name) + "/runstrategy", {
+        method: "PUT",
+        body: JSON.stringify({ strategy: select.value }),
+      });
+      toast("стратегия " + vm.name + ": " + select.value);
+      await loadAll();
+    } catch (e) {
+      toast(e.message, true);
+      select.value = vm.run_strategy || "manual";
+    }
+  };
+  return select;
 }
 
 function openEditVM(vm) {

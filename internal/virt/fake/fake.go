@@ -139,6 +139,19 @@ func (b *Backend) Create(ctx context.Context, spec virt.Spec) (virt.Domain, erro
 // SetResources changes vCPU and memory of a running machine, mirroring what
 // libvirt's live+config flags do. It refuses to shrink: vCPU unplug needs guest
 // cooperation, and silently pretending would be worse than saying no.
+// SetState forces a domain state. It exists for tests: crashing a machine on
+// demand is the only way to exercise the rerun-on-failure watchdog.
+func (b *Backend) SetState(name string, state virt.State) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	d, ok := b.domains[name]
+	if !ok {
+		return fmt.Errorf("%w: %s", virt.ErrNotFound, name)
+	}
+	d.State = state
+	return nil
+}
+
 func (b *Backend) SetResources(ctx context.Context, name string, vcpus, memoryMiB int) (virt.Domain, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -169,6 +182,7 @@ func (b *Backend) SetResources(ctx context.Context, name string, vcpus, memoryMi
 	}
 	if memoryMiB > d.MemoryMiB {
 		d.MemoryMiB = memoryMiB
+		d.MemoryCurrentMiB = memoryMiB
 	}
 	return *d, nil
 }

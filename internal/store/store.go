@@ -51,6 +51,15 @@ type VM struct {
 	Autostart         bool `json:"autostart,omitempty"`
 	StartOrder        int  `json:"start_order,omitempty"`
 	StartDelaySeconds int  `json:"start_delay_seconds,omitempty"`
+
+	// RunStrategy decides what the panel does with the machine on its own.
+	// Empty means "manual": nothing happens without a human. The other values
+	// follow the familiar vocabulary: always, once, halted, rerun-on-failure.
+	RunStrategy string `json:"run_strategy,omitempty"`
+	// MemoryAtBootMiB is what the guest was started with. MemoryMiB is the
+	// configured size and can grow; after a hot-plug the two differ, and saying
+	// so is more honest than showing one number.
+	MemoryAtBootMiB int `json:"memory_at_boot_mib,omitempty"`
 }
 
 // Template is a base image plus the defaults for VMs created from it.

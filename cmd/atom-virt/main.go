@@ -214,6 +214,10 @@ func main() {
 	defer stopBoot()
 	go handler.RunBootSequence(bootCtx)
 
+	// Watchdog for machines that asked to be restarted after a crash. A clean
+	// shutdown is a decision, so only the crashed state is picked up.
+	go handler.RunWatchdog(bootCtx, 20*time.Second)
+
 	if *token == "" && !isLoopback(*listenAddr) && handler.AuthEnabled() {
 		log.Printf("WARNING: API доступен не только с localhost; вход по паролю и токену включён")
 	}

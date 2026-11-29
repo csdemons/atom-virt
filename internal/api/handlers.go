@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -34,6 +35,10 @@ type vmView struct {
 	// MaxVCPUs and MaxMemoryMiB are the hot-plug ceilings declared at creation.
 	MaxVCPUs     int `json:"max_vcpus,omitempty"`
 	MaxMemoryMiB int `json:"max_memory_mib,omitempty"`
+	// Run strategy and memory history come from store.VM (metadata), not from
+	// here: redefining them would shadow the embedded fields. Only the live
+	// number belongs to the domain.
+	MemoryCurrentMiB int `json:"memory_current_mib,omitempty"`
 	// Autostart comes from store.VM (the panel's boot policy), not from here:
 	// redefining the field would shadow it and always report false.
 	Managed bool `json:"managed"`
@@ -59,6 +64,7 @@ func mergeView(meta store.VM, d *virt.Domain) vmView {
 	v.HostDevices = d.HostDevices
 	v.MaxVCPUs = d.MaxVCPUs
 	v.MaxMemoryMiB = d.MaxMemoryMiB
+	v.MemoryCurrentMiB = d.MemoryCurrentMiB
 	// Autostart is deliberately NOT taken from the domain: the panel owns the
 	// boot policy and keeps libvirt's own flag off, so the stored value is the
 	// true one.
@@ -171,6 +177,8 @@ func (s *Server) routeVMs(w http.ResponseWriter, r *http.Request, seg []string) 
 			s.handleBackupVM(w, r, name)
 		case "autostart":
 			s.handleVMAutostart(w, r, name)
+		case "runstrategy":
+			s.handleRunStrategy(w, r, name)
 		case "hotplug":
 			s.handleHotplug(w, r, name)
 		case "resize":
@@ -676,6 +684,16 @@ func (s *Server) handleVMAction(w http.ResponseWriter, r *http.Request, name, ac
 	switch action {
 	case "start":
 		err = s.hv.Start(r.Context(), name)
+		if err == nil {
+			// Remember what the guest booted with: after a hot-add the configured
+			// size and the booted size differ, and both are worth showing.
+			if vm, ok := s.st.GetVM(name); ok {
+				vm.MemoryAtBootMiB = vm.MemoryMiB
+				if putErr := s.st.PutVM(vm); putErr != nil {
+					log.Printf("не удалось запомнить размер памяти при старте %s: %v", name, putErr)
+				}
+			}
+		}
 	case "shutdown":
 		err = s.hv.Shutdown(r.Context(), name, s.cfg.ShutdownTimeout)
 	case "stop":

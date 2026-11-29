@@ -152,26 +152,29 @@ type Console struct {
 // hypervisor on every request and never persisted: the metadata store holds
 // only what the hypervisor cannot know (owner, template, description).
 type Domain struct {
-	Name         string      `json:"name"`
-	UUID         string      `json:"uuid,omitempty"`
-	State        State       `json:"state"`
-	MemoryMiB    int         `json:"memory_mib"`
-	VCPUs        int         `json:"vcpus"`
-	MaxVCPUs     int         `json:"max_vcpus,omitempty"`
-	MaxMemoryMiB int         `json:"max_memory_mib,omitempty"`
-	Persistent   bool        `json:"persistent"`
-	Autostart    bool        `json:"autostart"`
-	Disks        []Disk      `json:"disks,omitempty"`
-	Interfaces   []Interface `json:"interfaces,omitempty"`
-	ISO          string      `json:"iso,omitempty"`
-	Firmware     string      `json:"firmware,omitempty"`
-	SecureBoot   bool        `json:"secure_boot,omitempty"`
-	TPM          bool        `json:"tpm,omitempty"`
-	PinCPUs      string      `json:"pin_cpus,omitempty"`
-	HugePages    bool        `json:"hugepages,omitempty"`
-	NUMANode     string      `json:"numa_node,omitempty"`
-	HostDevices  []string    `json:"hostdevices,omitempty"`
-	Console      *Console    `json:"console,omitempty"`
+	Name         string `json:"name"`
+	UUID         string `json:"uuid,omitempty"`
+	State        State  `json:"state"`
+	MemoryMiB    int    `json:"memory_mib"`
+	VCPUs        int    `json:"vcpus"`
+	MaxVCPUs     int    `json:"max_vcpus,omitempty"`
+	MaxMemoryMiB int    `json:"max_memory_mib,omitempty"`
+	// MemoryCurrentMiB is what the guest has right now; after a hot-add it is
+	// larger than the size the machine booted with.
+	MemoryCurrentMiB int         `json:"memory_current_mib,omitempty"`
+	Persistent       bool        `json:"persistent"`
+	Autostart        bool        `json:"autostart"`
+	Disks            []Disk      `json:"disks,omitempty"`
+	Interfaces       []Interface `json:"interfaces,omitempty"`
+	ISO              string      `json:"iso,omitempty"`
+	Firmware         string      `json:"firmware,omitempty"`
+	SecureBoot       bool        `json:"secure_boot,omitempty"`
+	TPM              bool        `json:"tpm,omitempty"`
+	PinCPUs          string      `json:"pin_cpus,omitempty"`
+	HugePages        bool        `json:"hugepages,omitempty"`
+	NUMANode         string      `json:"numa_node,omitempty"`
+	HostDevices      []string    `json:"hostdevices,omitempty"`
+	Console          *Console    `json:"console,omitempty"`
 }
 
 // Snapshot is a named restore point of a domain.

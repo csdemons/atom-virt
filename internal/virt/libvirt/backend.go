@@ -433,20 +433,21 @@ func (b *Backend) Clone(ctx context.Context, source string, spec virt.CloneSpec)
 	}
 
 	newSpec := virt.Spec{
-		Name:       spec.Name,
-		MemoryMiB:  p.Memory.MiB(),
-		VCPUs:      p.vcpus(),
-		DiskPath:   target,
-		DiskFormat: "qcow2",
-		Network:    network,
-		Bridge:     bridge,
-		MAC:        spec.MAC,
-		Firmware:   p.firmware(),
-		SecureBoot: p.secureBoot(),
-		TPM:        p.hasTPM(),
-		PinCPUs:    p.pinCPUs(),
-		HugePages:  p.hugePages(),
-		NUMANode:   p.numaNode(),
+		Name:        spec.Name,
+		MemoryMiB:   p.Memory.MiB(),
+		VCPUs:       p.vcpus(),
+		DiskPath:    target,
+		DiskFormat:  "qcow2",
+		Network:     network,
+		Bridge:      bridge,
+		MAC:         spec.MAC,
+		Firmware:    p.firmware(),
+		SecureBoot:  p.secureBoot(),
+		TPM:         p.hasTPM(),
+		PinCPUs:     p.pinCPUs(),
+		HostDevices: p.hostDevices(),
+		HugePages:   p.hugePages(),
+		NUMANode:    p.numaNode(),
 	}
 	if newSpec.MemoryMiB <= 0 {
 		newSpec.MemoryMiB = 1024
@@ -1182,21 +1183,22 @@ func (b *Backend) describe(d *lv.Domain) (virt.Domain, error) {
 	p := parseDomainXML(desc)
 
 	dom := virt.Domain{
-		Name:       name,
-		UUID:       uuid,
-		State:      mapState(st),
-		MemoryMiB:  p.Memory.MiB(),
-		VCPUs:      p.vcpus(),
-		Persistent: true,
-		Disks:      p.disks(),
-		Interfaces: p.interfaces(),
-		ISO:        p.isoPath(),
-		Firmware:   p.firmware(),
-		SecureBoot: p.secureBoot(),
-		TPM:        p.hasTPM(),
-		PinCPUs:    p.pinCPUs(),
-		HugePages:  p.hugePages(),
-		NUMANode:   p.numaNode(),
+		Name:        name,
+		UUID:        uuid,
+		State:       mapState(st),
+		MemoryMiB:   p.Memory.MiB(),
+		VCPUs:       p.vcpus(),
+		Persistent:  true,
+		Disks:       p.disks(),
+		Interfaces:  p.interfaces(),
+		ISO:         p.isoPath(),
+		Firmware:    p.firmware(),
+		SecureBoot:  p.secureBoot(),
+		TPM:         p.hasTPM(),
+		PinCPUs:     p.pinCPUs(),
+		HostDevices: p.hostDevices(),
+		HugePages:   p.hugePages(),
+		NUMANode:    p.numaNode(),
 	}
 	if autostart, err := d.GetAutostart(); err == nil {
 		dom.Autostart = autostart
@@ -1349,9 +1351,42 @@ type devicesXML struct {
 	Disks      []diskXML     `xml:"disk"`
 	Interfaces []ifaceXML    `xml:"interface"`
 	Graphics   []graphicsXML `xml:"graphics"`
+	Hostdev    []hostdevXML  `xml:"hostdev"`
 	TPM        []struct {
 		Model string `xml:"model,attr"`
 	} `xml:"tpm"`
+}
+
+// hostdevXML is a PCI device handed to the guest.
+type hostdevXML struct {
+	Source struct {
+		Address struct {
+			Domain   string `xml:"domain,attr"`
+			Bus      string `xml:"bus,attr"`
+			Slot     string `xml:"slot,attr"`
+			Function string `xml:"function,attr"`
+		} `xml:"address"`
+	} `xml:"source"`
+}
+
+// hostDevices formats the passthrough devices the way the API uses them.
+func (d domainDesc) hostDevices() []string {
+	out := make([]string, 0, len(d.Devices.Hostdev))
+	for _, h := range d.Devices.Hostdev {
+		a := h.Source.Address
+		out = append(out, fmt.Sprintf("%s:%s:%s.%s",
+			trimHex(a.Domain, 4), trimHex(a.Bus, 2), trimHex(a.Slot, 2), trimHex(a.Function, 1)))
+	}
+	return out
+}
+
+// trimHex turns "0x01" into a fixed-width address component.
+func trimHex(v string, width int) string {
+	v = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(v)), "0x")
+	for len(v) < width {
+		v = "0" + v
+	}
+	return v
 }
 
 type diskXML struct {

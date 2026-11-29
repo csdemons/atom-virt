@@ -84,6 +84,7 @@
         <label>ISO<input name="iso" placeholder="путь на хосте; пусто — отсоединить"></label>
         <label>Добавить диск, ГиБ<input name="disk_gib" type="number" min="0" placeholder="0 — не добавлять"></label>
         <label>Добавить сеть<input name="nic" placeholder="имя сети libvirt"></label>
+        <label>PCI для проброса<input name="pci" placeholder="0000:01:00.0 через запятую"></label>
         <label class="inline"><input type="checkbox" name="autostart"> автозапуск при старте хоста</label>
         <label>Порядок запуска<input name="start_order" type="number" min="0" placeholder="0 — первым"></label>
         <label>Задержка после запуска, с<input name="start_delay" type="number" min="0" placeholder="0"></label>
@@ -354,6 +355,17 @@
       <tbody id="live-vms"></tbody>
     </table>
     <p class="empty hidden" id="live-vms-empty">Нет запущенных машин.</p>
+
+    <div class="row" style="margin-top: 22px">
+      <h2>PCI-устройства</h2>
+      <div class="spacer"></div>
+      <span class="mono" id="pci-iommu"></span>
+    </div>
+    <table>
+      <thead><tr><th>Адрес</th><th>Класс</th><th>Драйвер</th><th>IOMMU</th><th>В машине</th></tr></thead>
+      <tbody id="pci-body"></tbody>
+    </table>
+    <p class="empty hidden" id="pci-empty">Устройств не видно: sysfs недоступен.</p>
   </section>
 
   <section id="tab-templates" class="hidden">

@@ -152,23 +152,24 @@ type Console struct {
 // hypervisor on every request and never persisted: the metadata store holds
 // only what the hypervisor cannot know (owner, template, description).
 type Domain struct {
-	Name       string      `json:"name"`
-	UUID       string      `json:"uuid,omitempty"`
-	State      State       `json:"state"`
-	MemoryMiB  int         `json:"memory_mib"`
-	VCPUs      int         `json:"vcpus"`
-	Persistent bool        `json:"persistent"`
-	Autostart  bool        `json:"autostart"`
-	Disks      []Disk      `json:"disks,omitempty"`
-	Interfaces []Interface `json:"interfaces,omitempty"`
-	ISO        string      `json:"iso,omitempty"`
-	Firmware   string      `json:"firmware,omitempty"`
-	SecureBoot bool        `json:"secure_boot,omitempty"`
-	TPM        bool        `json:"tpm,omitempty"`
-	PinCPUs    string      `json:"pin_cpus,omitempty"`
-	HugePages  bool        `json:"hugepages,omitempty"`
-	NUMANode   string      `json:"numa_node,omitempty"`
-	Console    *Console    `json:"console,omitempty"`
+	Name        string      `json:"name"`
+	UUID        string      `json:"uuid,omitempty"`
+	State       State       `json:"state"`
+	MemoryMiB   int         `json:"memory_mib"`
+	VCPUs       int         `json:"vcpus"`
+	Persistent  bool        `json:"persistent"`
+	Autostart   bool        `json:"autostart"`
+	Disks       []Disk      `json:"disks,omitempty"`
+	Interfaces  []Interface `json:"interfaces,omitempty"`
+	ISO         string      `json:"iso,omitempty"`
+	Firmware    string      `json:"firmware,omitempty"`
+	SecureBoot  bool        `json:"secure_boot,omitempty"`
+	TPM         bool        `json:"tpm,omitempty"`
+	PinCPUs     string      `json:"pin_cpus,omitempty"`
+	HugePages   bool        `json:"hugepages,omitempty"`
+	NUMANode    string      `json:"numa_node,omitempty"`
+	HostDevices []string    `json:"hostdevices,omitempty"`
+	Console     *Console    `json:"console,omitempty"`
 }
 
 // Snapshot is a named restore point of a domain.
@@ -227,7 +228,11 @@ type Spec struct {
 	// ExtraDisks are data disks besides the boot disk, and ExtraInterfaces are
 	// network cards besides the primary one. Both are used when editing an
 	// existing machine; creation leaves them empty.
-	ExtraDisks      []Disk
+	ExtraDisks []Disk
+	// HostDevices are PCI addresses handed straight to the guest
+	// ("0000:01:00.0"). The host must have IOMMU enabled and the device must not
+	// belong to another machine.
+	HostDevices     []string
 	ExtraInterfaces []Interface
 }
 

@@ -13,6 +13,8 @@ func (s *Server) routeHost(w http.ResponseWriter, r *http.Request, seg []string)
 		s.handleHost(w, r)
 	case len(seg) == 2 && seg[1] == "maintenance":
 		s.handleMaintenance(w, r)
+	case len(seg) == 2 && seg[1] == "pci":
+		s.handleHostPCI(w, r)
 	case len(seg) == 2 && seg[1] == "interfaces":
 		if s.net == nil {
 			s.failf(w, http.StatusServiceUnavailable, "unavailable", "host networking is not configured")

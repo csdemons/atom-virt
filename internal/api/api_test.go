@@ -2125,6 +2125,61 @@ func TestRestoreKeepsBridge(t *testing.T) {
 	}
 }
 
+// TestPCIPassthrough covers handing a host device to a guest: the address is
+// validated, it reaches the domain, and the same device cannot be given twice.
+func TestPCIPassthrough(t *testing.T) {
+	h := newHarness(t, "")
+
+	code, vm := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "gpu-vm", "template": "debian-12",
+		"pci": []string{"0000:01:00.0"},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create with passthrough: want 201, got %d (%v)", code, vm)
+	}
+	devices, _ := vm["hostdevices"].([]interface{})
+	if len(devices) != 1 || devices[0] != "0000:01:00.0" {
+		t.Fatalf("passthrough did not reach the domain: %v", vm["hostdevices"])
+	}
+
+	// A malformed address is refused before anything is created.
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "bad-pci", "template": "debian-12", "pci": []string{"nonsense"},
+	}); code != http.StatusBadRequest {
+		t.Fatalf("bad address: want 400, got %d", code)
+	}
+
+	// The same device cannot live in two guests.
+	if code, body := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "second-vm", "template": "debian-12", "pci": []string{"0000:01:00.0"},
+	}); code != http.StatusConflict {
+		t.Fatalf("device already in use: want 409, got %d (%v)", code, body)
+	}
+
+	// Detaching: an explicit empty list removes the device.
+	code, vm = h.do(t, http.MethodPut, "/api/v1/vms/gpu-vm", map[string]interface{}{
+		"pci": []string{},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("detach: want 200, got %d (%v)", code, vm)
+	}
+	// The field is omitted when empty, so absence is the detached state.
+	if devices, ok := vm["hostdevices"].([]interface{}); ok && len(devices) != 0 {
+		t.Fatalf("the device was not detached: %v", devices)
+	}
+}
+
+func TestHostPCIEndpoint(t *testing.T) {
+	h := newHarness(t, "")
+	code, body := h.do(t, http.MethodGet, "/api/v1/host/pci", nil)
+	if code != http.StatusOK {
+		t.Fatalf("pci inventory: want 200, got %d", code)
+	}
+	if _, ok := body["devices"]; !ok {
+		t.Fatalf("no devices key: %v", body)
+	}
+}
+
 func TestTemplateISO(t *testing.T) {
 	h := newHarness(t, "")
 

@@ -119,14 +119,15 @@ func (b *Backend) Create(ctx context.Context, spec virt.Spec) (virt.Domain, erro
 			Path:   spec.DiskPath,
 			Format: spec.DiskFormat,
 		}},
-		Interfaces: []virt.Interface{{MAC: mac, Bridge: spec.Bridge, Network: spec.Network, Model: "virtio"}},
-		ISO:        spec.ISO,
-		Firmware:   spec.Firmware,
-		SecureBoot: spec.SecureBoot,
-		TPM:        spec.TPM,
-		PinCPUs:    spec.PinCPUs,
-		HugePages:  spec.HugePages,
-		NUMANode:   spec.NUMANode,
+		Interfaces:  []virt.Interface{{MAC: mac, Bridge: spec.Bridge, Network: spec.Network, Model: "virtio"}},
+		ISO:         spec.ISO,
+		Firmware:    spec.Firmware,
+		SecureBoot:  spec.SecureBoot,
+		TPM:         spec.TPM,
+		PinCPUs:     spec.PinCPUs,
+		HugePages:   spec.HugePages,
+		NUMANode:    spec.NUMANode,
+		HostDevices: spec.HostDevices,
 	}
 	b.domains[spec.Name] = d
 	return clone(*d), nil
@@ -180,6 +181,7 @@ func (b *Backend) Update(ctx context.Context, spec virt.Spec) (virt.Domain, erro
 	cur.VCPUs = spec.VCPUs
 	cur.Disks = disks
 	cur.Interfaces = ifaces
+	cur.HostDevices = spec.HostDevices
 	cur.ISO = spec.ISO
 	cur.Firmware = spec.Firmware
 	cur.SecureBoot = spec.SecureBoot
@@ -267,20 +269,21 @@ func (b *Backend) DefineExisting(ctx context.Context, spec virt.Spec) (virt.Doma
 		mac = randomMAC()
 	}
 	d := &virt.Domain{
-		Name:       spec.Name,
-		UUID:       randomUUID(),
-		State:      virt.StateShutoff,
-		MemoryMiB:  spec.MemoryMiB,
-		VCPUs:      spec.VCPUs,
-		Persistent: true,
-		Disks:      disksFromSpec(spec),
-		Interfaces: ifacesFromSpec(spec, mac),
-		Firmware:   spec.Firmware,
-		SecureBoot: spec.SecureBoot,
-		TPM:        spec.TPM,
-		PinCPUs:    spec.PinCPUs,
-		HugePages:  spec.HugePages,
-		NUMANode:   spec.NUMANode,
+		Name:        spec.Name,
+		UUID:        randomUUID(),
+		State:       virt.StateShutoff,
+		MemoryMiB:   spec.MemoryMiB,
+		VCPUs:       spec.VCPUs,
+		Persistent:  true,
+		Disks:       disksFromSpec(spec),
+		Interfaces:  ifacesFromSpec(spec, mac),
+		Firmware:    spec.Firmware,
+		SecureBoot:  spec.SecureBoot,
+		TPM:         spec.TPM,
+		PinCPUs:     spec.PinCPUs,
+		HugePages:   spec.HugePages,
+		NUMANode:    spec.NUMANode,
+		HostDevices: spec.HostDevices,
 	}
 	b.domains[spec.Name] = d
 	return clone(*d), nil
@@ -408,20 +411,21 @@ func (b *Backend) Clone(ctx context.Context, source string, spec virt.CloneSpec)
 	}
 
 	d := &virt.Domain{
-		Name:       spec.Name,
-		UUID:       randomUUID(),
-		State:      virt.StateShutoff,
-		MemoryMiB:  src.MemoryMiB,
-		VCPUs:      src.VCPUs,
-		Persistent: true,
-		Disks:      []virt.Disk{{Target: "vda", Path: target, Format: "qcow2"}},
-		Interfaces: []virt.Interface{{MAC: mac, Network: network, Model: "virtio"}},
-		Firmware:   src.Firmware,
-		SecureBoot: src.SecureBoot,
-		TPM:        src.TPM,
-		PinCPUs:    src.PinCPUs,
-		HugePages:  src.HugePages,
-		NUMANode:   src.NUMANode,
+		Name:        spec.Name,
+		UUID:        randomUUID(),
+		State:       virt.StateShutoff,
+		MemoryMiB:   src.MemoryMiB,
+		VCPUs:       src.VCPUs,
+		Persistent:  true,
+		Disks:       []virt.Disk{{Target: "vda", Path: target, Format: "qcow2"}},
+		Interfaces:  []virt.Interface{{MAC: mac, Network: network, Model: "virtio"}},
+		Firmware:    src.Firmware,
+		SecureBoot:  src.SecureBoot,
+		TPM:         src.TPM,
+		PinCPUs:     src.PinCPUs,
+		HugePages:   src.HugePages,
+		NUMANode:    src.NUMANode,
+		HostDevices: src.HostDevices,
 	}
 	b.domains[spec.Name] = d
 	return clone(*d), nil

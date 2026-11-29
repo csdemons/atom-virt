@@ -29,6 +29,8 @@ type vmView struct {
 	ISO        string           `json:"iso,omitempty"`
 	IP         string           `json:"ip,omitempty"`
 	Console    *virt.Console    `json:"console,omitempty"`
+	// HostDevices are PCI addresses passed through to this machine.
+	HostDevices []string `json:"hostdevices,omitempty"`
 	// Autostart comes from store.VM (the panel's boot policy), not from here:
 	// redefining the field would shadow it and always report false.
 	Managed bool `json:"managed"`
@@ -51,6 +53,7 @@ func mergeView(meta store.VM, d *virt.Domain) vmView {
 	v.HugePages = d.HugePages
 	v.NUMANode = d.NUMANode
 	v.Console = d.Console
+	v.HostDevices = d.HostDevices
 	// Autostart is deliberately NOT taken from the domain: the panel owns the
 	// boot policy and keeps libvirt's own flag off, so the stored value is the
 	// true one.
@@ -327,6 +330,8 @@ type createVMRequest struct {
 	Datastore   string `json:"datastore"`
 	Network     string `json:"network"`
 	Bridge      string `json:"bridge"`
+	// PCI is the list of host PCI addresses to pass through (0000:01:00.0).
+	PCI []string `json:"pci"`
 }
 
 func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
@@ -416,6 +421,11 @@ func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 		PinCPUs:     tpl.PinCPUs,
 		HugePages:   tpl.HugePages,
 		NUMANode:    tpl.NUMANode,
+		HostDevices: req.PCI,
+	}
+	if err := s.validatePCI(r.Context(), req.PCI, req.Name); err != nil {
+		s.fail(w, err)
+		return
 	}
 	if err := spec.Validate(); err != nil {
 		s.fail(w, err)

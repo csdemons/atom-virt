@@ -22,6 +22,9 @@ type updateVMRequest struct {
 	// keeps the devices the machine already has, an empty one detaches all.
 	ExtraDisks      *[]extraDisk      `json:"extra_disks"`
 	ExtraInterfaces *[]extraInterface `json:"extra_interfaces"`
+	// PCI is the passthrough list: nil keeps what the machine has, an explicit
+	// list replaces it, an empty list detaches everything.
+	PCI *[]string `json:"pci"`
 }
 
 type extraDisk struct {
@@ -148,6 +151,16 @@ func (s *Server) handleUpdateVM(w http.ResponseWriter, r *http.Request, name str
 				Format: "qcow2",
 			})
 		}
+	}
+
+	if req.PCI == nil {
+		spec.HostDevices = d.HostDevices
+	} else {
+		if err := s.validatePCI(r.Context(), *req.PCI, name); err != nil {
+			s.fail(w, err)
+			return
+		}
+		spec.HostDevices = *req.PCI
 	}
 
 	if req.ExtraInterfaces == nil {

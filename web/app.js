@@ -1100,11 +1100,36 @@ async function toggleMaintenance() {
   }
 }
 
+// loadPCI lists the host devices available for passthrough and who owns them.
+async function loadPCI() {
+  const body = document.getElementById("pci-body");
+  if (!body) return;
+  try {
+    const data = await api("/host/pci");
+    const devices = data.devices || [];
+    body.replaceChildren();
+    document.getElementById("pci-empty").classList.toggle("hidden", devices.length > 0);
+    document.getElementById("pci-iommu").textContent = data.iommu ? "IOMMU включён" : "IOMMU не обнаружен";
+    for (const d of devices) {
+      body.append(el("tr", {},
+        el("td", { class: "mono", text: d.address }),
+        el("td", { text: (d.class_label || d.class) + (d.passthrough ? "" : " · мост") }),
+        el("td", { class: "mono", text: d.driver || "—" }),
+        el("td", { text: d.iommu_group ? String(d.iommu_group) : "—" }),
+        el("td", { text: d.attached_to || "—" })
+      ));
+    }
+  } catch (e) {
+    /* a viewer sees an empty table; the inventory is read-only anyway */
+  }
+}
+
 async function loadAll() {
   try {
     await Promise.all([loadHost(), loadVMs(), loadTemplates(), loadNetworks(), loadDatastores(), loadTasks()]);
     await loadAlerts();
     await loadMaintenance();
+    await loadPCI();
     await loadUpdate();
   } catch (e) {
     toast(e.message, true);
@@ -1409,6 +1434,7 @@ function openEditVM(vm) {
   form.elements["autostart"].checked = !!vm.autostart;
   form.elements["start_order"].value = vm.start_order || 0;
   form.elements["start_delay"].value = vm.start_delay_seconds || 0;
+  form.elements["pci"].value = (vm.hostdevices || []).join(", ");
   form.classList.remove("hidden");
   form.scrollIntoView({ behavior: "smooth", block: "center" });
 }
@@ -1497,6 +1523,9 @@ function bindForms() {
       iso: f["iso"].value.trim(),
       extra_disks: extraDisks,
       extra_interfaces: extraNics,
+      // Always stated explicitly: the server reads an absent key as "keep the
+      // devices", and the panel shows the full desired list.
+      pci: f["pci"].value.split(",").map((s) => s.trim()).filter(Boolean),
     };
     try {
       await api("/vms/" + encodeURIComponent(vm.name), { method: "PUT", body: JSON.stringify(payload) });

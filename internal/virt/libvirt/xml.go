@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"atom-virt/internal/hostpci"
 	"atom-virt/internal/virt"
 )
 
@@ -177,6 +178,20 @@ func buildDomainXML(spec virt.Spec) string {
 		// swtpm-backed emulated TPM 2.0: what Windows 11 and measured boot want.
 		b.WriteString("    <tpm model='tpm-crb'>\n      <backend type='emulator' version='2.0'/>\n    </tpm>\n")
 	}
+	// PCI passthrough: the device is detached from the host driver and handed to
+	// the guest. managed='yes' lets libvirt take care of the detach/reattach.
+	for _, address := range spec.HostDevices {
+		domain, bus, slot, function, err := hostpci.ParseAddress(address)
+		if err != nil {
+			continue // validation happens before this point
+		}
+		b.WriteString("    <hostdev mode='subsystem' type='pci' managed='yes'>\n")
+		b.WriteString("      <source>\n")
+		fmt.Fprintf(&b, "        <address domain='%s' bus='%s' slot='%s' function='%s'/>\n",
+			domain, bus, slot, function)
+		b.WriteString("      </source>\n    </hostdev>\n")
+	}
+
 	b.WriteString("    <memballoon model='virtio'/>\n")
 	b.WriteString("    <rng model='virtio'>\n      <backend model='random'>/dev/urandom</backend>\n    </rng>\n")
 	b.WriteString("  </devices>\n</domain>\n")

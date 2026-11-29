@@ -40,6 +40,8 @@ type Config struct {
 	// CAP_NET_ADMIN for `ip link add`, which the packaged unit deliberately
 	// does not grant. Planning stays available either way.
 	Privileged bool
+	// PCIRoot is where the PCI inventory is read; empty means sysfs.
+	PCIRoot string
 }
 
 // Deps are the collaborators a server needs. A struct keeps the constructor

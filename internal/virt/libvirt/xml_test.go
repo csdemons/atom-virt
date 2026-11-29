@@ -190,6 +190,34 @@ func TestBuildDomainXMLExtraDevices(t *testing.T) {
 	}
 }
 
+func TestBuildDomainXMLPassthrough(t *testing.T) {
+	spec := baseSpec()
+	spec.HostDevices = []string{"0000:01:00.0", "0000:02:1f.3"}
+	xml := buildDomainXML(spec)
+
+	if n := strings.Count(xml, "<hostdev mode='subsystem' type='pci' managed='yes'>"); n != 2 {
+		t.Fatalf("expected two hostdev blocks, got %d:\n%s", n, xml)
+	}
+	for _, want := range []string{
+		"<address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>",
+		"<address domain='0x0000' bus='0x02' slot='0x1f' function='0x3'/>",
+	} {
+		if !strings.Contains(xml, want) {
+			t.Fatalf("missing %q in:\n%s", want, xml)
+		}
+	}
+}
+
+func TestBuildDomainXMLSkipsBadAddress(t *testing.T) {
+	spec := baseSpec()
+	spec.HostDevices = []string{"not-an-address"}
+	xml := buildDomainXML(spec)
+
+	if strings.Contains(xml, "<hostdev") {
+		t.Fatalf("an invalid address must not become a hostdev:\n%s", xml)
+	}
+}
+
 func TestBuildDomainXMLBootOrder(t *testing.T) {
 	spec := baseSpec()
 	spec.ISO = "/srv/iso/debian.iso"

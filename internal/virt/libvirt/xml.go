@@ -80,6 +80,11 @@ func buildDomainXMLWithType(spec virt.Spec, domainType string) string {
 		// update renames the files.
 		b.WriteString("  <os firmware='efi'>\n")
 		b.WriteString("    <type arch='x86_64' machine='q35'>hvm</type>\n")
+		if spec.NVRAMPath != "" {
+			// Our own variable store instead of libvirt's root-owned one: the
+			// panel can then back it up and restore it without privileges.
+			fmt.Fprintf(&b, "    <nvram>%s</nvram>\n", esc(spec.NVRAMPath))
+		}
 		if spec.SecureBoot {
 			b.WriteString("    <firmware>\n      <feature enabled='yes' name='secure-boot'/>\n    </firmware>\n")
 		}
@@ -194,7 +199,12 @@ func buildDomainXMLWithType(spec virt.Spec, domainType string) string {
 	b.WriteString("    <channel type='unix'>\n      <target type='virtio' name='org.qemu.guest_agent.0'/>\n    </channel>\n")
 	if spec.TPM {
 		// swtpm-backed emulated TPM 2.0: what Windows 11 and measured boot want.
-		b.WriteString("    <tpm model='tpm-crb'>\n      <backend type='emulator' version='2.0'/>\n    </tpm>\n")
+		b.WriteString("    <tpm model='tpm-crb'>\n      <backend type='emulator' version='2.0'>\n")
+		if spec.TPMSourceDir != "" {
+			// State in our data directory, for the same reason as NVRAM.
+			fmt.Fprintf(&b, "        <source dir='%s'/>\n", esc(spec.TPMSourceDir))
+		}
+		b.WriteString("      </backend>\n    </tpm>\n")
 	}
 	// PCI passthrough: the device is detached from the host driver and handed to
 	// the guest. managed='yes' lets libvirt take care of the detach/reattach.

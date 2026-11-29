@@ -256,6 +256,30 @@ func TestBuildDomainXMLDomainType(t *testing.T) {
 	}
 }
 
+// TestBuildDomainXMLOwnsState pins where UEFI variables and vTPM state live: our
+// paths mean the files can be backed up without root.
+func TestBuildDomainXMLOwnsState(t *testing.T) {
+	spec := baseSpec()
+	spec.Firmware = virt.FirmwareEFI
+	spec.TPM = true
+	spec.NVRAMPath = "/var/lib/atom-virt/vmstate/web-01/nvram.fd"
+	spec.TPMSourceDir = "/var/lib/atom-virt/vmstate/web-01/tpm"
+	xml := buildDomainXML(spec)
+
+	if !strings.Contains(xml, "<nvram>/var/lib/atom-virt/vmstate/web-01/nvram.fd</nvram>") {
+		t.Fatalf("NVRAM path missing:\n%s", xml)
+	}
+	if !strings.Contains(xml, "<source dir='/var/lib/atom-virt/vmstate/web-01/tpm'/>") {
+		t.Fatalf("vTPM source directory missing:\n%s", xml)
+	}
+
+	// Without explicit paths libvirt keeps its own, so nothing extra is emitted.
+	plain := buildDomainXML(baseSpec())
+	if strings.Contains(plain, "<nvram>") || strings.Contains(plain, "<source dir=") {
+		t.Fatalf("a machine without owned state must not point anywhere:\n%s", plain)
+	}
+}
+
 func TestBuildDomainXMLBootOrder(t *testing.T) {
 	spec := baseSpec()
 	spec.ISO = "/srv/iso/debian.iso"

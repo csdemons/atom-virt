@@ -2304,6 +2304,73 @@ func TestUpdateApplyIsRefusedFromThePanel(t *testing.T) {
 	}
 }
 
+// TestBackupKeepsUEFIAndTPMState is the BitLocker scenario: the machine's own
+// UEFI variables and vTPM state must come back byte for byte, without a
+// privileged helper.
+func TestBackupKeepsUEFIAndTPMState(t *testing.T) {
+	h := newHarness(t, "")
+
+	base := filepath.Join(h.dir, "base.qcow2")
+	if err := os.WriteFile(base, []byte("base"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, _ := h.do(t, http.MethodPost, "/api/v1/templates", map[string]interface{}{
+		"name": "efi-tpl", "base_image": base, "firmware": "efi", "secure_boot": true, "tpm": true,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("template: want 201, got %d", code)
+	}
+	if code, body := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "win-vm", "template": "efi-tpl",
+	}); code != http.StatusCreated {
+		t.Fatalf("create: want 201, got %d (%v)", code, body)
+	}
+
+	// Simulate the firmware and swtpm writing their state.
+	nvram := filepath.Join(h.dir, "vmstate", "win-vm", "nvram.fd")
+	if err := os.MkdirAll(filepath.Dir(nvram), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nvram, []byte("efi-variables-before-backup"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tpmDir := filepath.Join(h.dir, "vmstate", "win-vm", "tpm")
+	if err := os.MkdirAll(tpmDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tpmDir, "tpm2-00.permall"), []byte("tpm-state"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code, archive := h.do(t, http.MethodPost, "/api/v1/vms/win-vm/backup", nil)
+	if code != http.StatusCreated {
+		t.Fatalf("backup: want 201, got %d", code)
+	}
+	file, _ := archive["file"].(string)
+
+	code, restored := h.do(t, http.MethodPost, "/api/v1/backups/"+file+"/restore", map[string]interface{}{
+		"name": "win-copy",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("restore: want 201, got %d (%v)", code, restored)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(h.dir, "vmstate", "win-copy", "nvram.fd"))
+	if err != nil {
+		t.Fatalf("the restored machine has no NVRAM: %v", err)
+	}
+	if string(raw) != "efi-variables-before-backup" {
+		t.Fatalf("NVRAM came back changed: %q", raw)
+	}
+	tpmRaw, err := os.ReadFile(filepath.Join(h.dir, "vmstate", "win-copy", "tpm", "tpm2-00.permall"))
+	if err != nil {
+		t.Fatalf("the restored machine has no vTPM state: %v", err)
+	}
+	if string(tpmRaw) != "tpm-state" {
+		t.Fatalf("vTPM state came back changed: %q", tpmRaw)
+	}
+}
+
 func TestTemplateISO(t *testing.T) {
 	h := newHarness(t, "")
 

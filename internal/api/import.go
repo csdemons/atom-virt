@@ -173,6 +173,12 @@ func (s *Server) importVM(w http.ResponseWriter, r *http.Request, background boo
 		Firmware:   firmware,
 	}
 
+	if err := s.attachVMState(&spec, req.Name); err != nil {
+		s.finishTask(task, err)
+		s.fail(w, err)
+		return
+	}
+
 	// Verification defines the machine without a network card first, boots it,
 	// waits, stops it, and only then attaches the real network. The imported
 	// guest never appears on the production network before it is known good.

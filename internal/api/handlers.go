@@ -433,6 +433,10 @@ func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 		MaxVCPUs:     maxVCPUs,
 		MaxMemoryMiB: maxMemoryMiB,
 	}
+	if err := s.attachVMState(&spec, req.Name); err != nil {
+		s.fail(w, err)
+		return
+	}
 	if err := s.validatePCI(r.Context(), req.PCI, req.Name); err != nil {
 		s.fail(w, err)
 		return

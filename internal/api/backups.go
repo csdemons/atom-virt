@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"atom-virt/internal/backup"
-	"atom-virt/internal/helper"
 	"atom-virt/internal/hostinfo"
 	"atom-virt/internal/store"
 	"atom-virt/internal/virt"
@@ -187,24 +186,13 @@ func (s *Server) backupVM(ctx context.Context, name, actor string) (backup.Archi
 		meta.Network = meta.NICs[0].Network
 	}
 
-	// UEFI variables and TPM state live in root-owned directories. Capture them
-	// when readable and say so in meta when not: a restore without NVRAM is a
-	// different machine for Windows guests, and silently pretending otherwise
-	// would be worse than a warning.
+	// UEFI variables and TPM state: ours when the machine was created by this
+	// version, libvirt's root-owned files for older machines.
+	nvramPath, tpmDir := s.stateFiles(name, d.UUID)
 	src := backup.Source{
 		Disks:  disks,
-		NVRAM:  libvirtNVRAMPath(name),
-		TPMDir: libvirtTPMDir(d.UUID),
-	}
-	if src.NVRAM != "" {
-		if _, err := os.Stat(src.NVRAM); err != nil {
-			src.NVRAM = ""
-		}
-	}
-	if src.TPMDir != "" {
-		if _, err := os.Stat(src.TPMDir); err != nil {
-			src.TPMDir = ""
-		}
+		NVRAM:  nvramPath,
+		TPMDir: tpmDir,
 	}
 
 	return backup.Create(ctx, s.backupRun, qemuImgPath(), src, s.backupDir(), meta, time.Now())
@@ -484,6 +472,14 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request, fil
 		HugePages:  meta.HugePages,
 		NUMANode:   meta.NUMANode,
 	}
+	// The restored machine keeps its UEFI/TPM state in our own directory, so the
+	// files below land there instead of libvirt's root-owned ones.
+	if err := s.attachVMState(&spec, name); err != nil {
+		cleanup()
+		s.finishTask(task, err)
+		s.fail(w, err)
+		return
+	}
 	// Additional disks and network cards come back exactly as they were.
 	for i, path := range targets {
 		if i == 0 {
@@ -519,34 +515,26 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request, fil
 		return
 	}
 
-	// UEFI variables and TPM state are restored through the privileged helper
-	// when it is running; without it the machine still works but starts with a
-	// fresh NVRAM, and that has to be said out loud.
+	// UEFI variables and TPM state go back into the machine's own state
+	// directory, which the service owns: no helper, no root, and the guest keeps
+	// its BitLocker keys. Archives from older versions carry the same files, so
+	// they restore the same way.
 	var warnings []string
-	useHelper := s.helper != nil && s.helper.Available()
 	if payload.NVRAM != "" {
-		var err error
-		if useHelper {
-			err = s.helper.Call(r.Context(), helper.Request{
-				Op: helper.OpCopyFile, Src: payload.NVRAM, Dst: libvirtNVRAMPath(name),
-			})
-		} else {
-			err = copyInto(payload.NVRAM, libvirtNVRAMPath(name))
+		dst := spec.NVRAMPath
+		if dst == "" {
+			dst = libvirtNVRAMPath(name)
 		}
-		if err != nil {
+		if err := copyInto(payload.NVRAM, dst); err != nil {
 			warnings = append(warnings, "NVRAM не восстановлен: "+err.Error())
 		}
 	}
 	if payload.TPMDir != "" {
-		var err error
-		if useHelper {
-			err = s.helper.Call(r.Context(), helper.Request{
-				Op: helper.OpCopyDir, Src: payload.TPMDir, Dst: libvirtTPMDir(d.UUID),
-			})
-		} else {
-			err = copyDirInto(payload.TPMDir, libvirtTPMDir(d.UUID))
+		dst := spec.TPMSourceDir
+		if dst == "" {
+			dst = libvirtTPMDir(d.UUID)
 		}
-		if err != nil {
+		if err := copyDirInto(payload.TPMDir, dst); err != nil {
 			warnings = append(warnings, "состояние vTPM не восстановлено: "+err.Error())
 		}
 	}

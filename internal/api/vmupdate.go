@@ -188,6 +188,11 @@ func (s *Server) handleUpdateVM(w http.ResponseWriter, r *http.Request, name str
 		}
 	}
 
+	if err := s.attachVMState(&spec, name); err != nil {
+		s.fail(w, err)
+		return
+	}
+
 	task := s.startTask(r, "vm.update", name)
 	updated, err := s.hv.Update(r.Context(), spec)
 	if err != nil {

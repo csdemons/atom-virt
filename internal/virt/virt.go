@@ -241,6 +241,11 @@ type Spec struct {
 	// belong to another machine.
 	HostDevices     []string
 	ExtraInterfaces []Interface
+	// NVRAMPath and TPMSourceDir keep UEFI variables and vTPM state inside the
+	// panel's own data directory. Files it owns need no root to read or write,
+	// which is what makes them back up and restore like any other data.
+	NVRAMPath    string
+	TPMSourceDir string
 }
 
 // NamePattern is the set of names atom-virt accepts. Names end up in file

@@ -2,8 +2,8 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
-	"path/filepath"
 	"time"
 
 	"atom-virt/internal/update"
@@ -55,9 +55,12 @@ func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// handleUpdateApply installs the newest release. It needs root, and it restarts
-// the service, so it answers before doing the work and the result lands in the
-// task log.
+// handleUpdateApply answers POST /update.
+//
+// It deliberately refuses: a process cannot verify the version that replaces it.
+// The panel would restart and have no way to say "the new version did not come
+// up", let alone put the old binary back. `atom-virt -update` does exactly that,
+// so the panel points at it instead of pretending to self-update.
 func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		methodNotAllowed(w, "POST")
@@ -67,57 +70,15 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 		s.failf(w, http.StatusNotImplemented, "not_implemented", "проверка обновлений не настроена")
 		return
 	}
-	if !s.cfg.Privileged {
-		s.failf(w, http.StatusNotImplemented, "not_implemented",
-			"установка обновления требует прав root: запустите "+
-				"`atom-virt -update` на хосте или перезапустите сервис с привилегиями")
-		return
-	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
 
-	rel, err := s.updater.Latest(ctx)
-	if err != nil {
-		s.fail(w, err)
-		return
+	hint := ""
+	if rel, err := s.updater.Latest(ctx); err == nil {
+		hint = fmt.Sprintf(" Доступна версия %s (сейчас %s).", update.Version(rel.Tag), s.cfg.Version)
 	}
-	if update.Compare(rel.Tag, s.cfg.Version) <= 0 {
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"updated": false, "current": s.cfg.Version, "message": "установлена последняя версия",
-		})
-		return
-	}
-	asset, err := update.PickDeb(rel)
-	if err != nil {
-		s.fail(w, err)
-		return
-	}
-
-	task := s.startTaskAs(PrincipalFrom(r.Context()).Name, "update.install", update.Version(rel.Tag))
-	dir := filepath.Join(s.cfg.DataDir, "updates")
-	client := s.updater
-
-	// The download and dpkg run outside the request: the request would be cut
-	// when the service restarts, and the operator still needs the outcome.
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
-		defer cancel()
-
-		path, err := client.Download(ctx, asset, dir)
-		if err != nil {
-			s.finishTask(task, err)
-			return
-		}
-		if err := update.Install(ctx, s.updateRunner, path); err != nil {
-			s.finishTask(task, err)
-			return
-		}
-		s.finishTask(task, nil)
-	}()
-
-	writeJSON(w, http.StatusAccepted, map[string]interface{}{
-		"updated": true, "from": s.cfg.Version, "to": update.Version(rel.Tag),
-		"message": "обновление скачивается и устанавливается; сервис перезапустится",
-	})
+	s.failf(w, http.StatusConflict, "invalid_state",
+		"обновление выполняется на хосте командой `atom-virt -update`: она проверяет, что новая "+
+			"версия отвечает, и сама возвращает предыдущую, если нет.%s", hint)
 }

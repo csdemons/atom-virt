@@ -55,12 +55,13 @@ func main() {
 		tlsKey     = flag.String("tls-key", "", "TLS private key for -tls-cert")
 		netRecover = flag.Bool("net-recover", false, "roll back an unconfirmed host network change and exit")
 
-		updateRepo   = flag.String("update-repo", "csdemons/atom-virt", "GitHub repository to check for releases")
-		updateCheck  = flag.Bool("update-check", false, "print whether a newer release exists and exit")
-		updateApply  = flag.Bool("update", false, "install the newest release and exit (needs root)")
-		stopGuests   = flag.String("stop-guests", "auto", "stop guests on shutdown: auto (only on host shutdown), always, never")
-		helperSocket = flag.String("helper-socket", "/run/atom-virt/helper.sock", "unix socket of the privileged helper")
-		helperMode   = flag.Bool("helper", false, "run as the privileged helper (root) and exit")
+		updateRepo     = flag.String("update-repo", "csdemons/atom-virt", "GitHub repository to check for releases")
+		updateCheck    = flag.Bool("update-check", false, "print whether a newer release exists and exit")
+		updateApply    = flag.Bool("update", false, "install the newest release and exit (needs root)")
+		updateHealthTO = flag.Duration("update-health-timeout", time.Minute, "how long to wait for the new version to answer /health before rolling back")
+		stopGuests     = flag.String("stop-guests", "auto", "stop guests on shutdown: auto (only on host shutdown), always, never")
+		helperSocket   = flag.String("helper-socket", "/run/atom-virt/helper.sock", "unix socket of the privileged helper")
+		helperMode     = flag.Bool("helper", false, "run as the privileged helper (root) and exit")
 
 		ldapURL     = flag.String("ldap-url", "", "LDAP/ALD URL, e.g. ldaps://dc1.example.ru:636; empty disables directory login")
 		ldapBase    = flag.String("ldap-base", "", "base DN for the user search, e.g. dc=example,dc=ru")
@@ -77,7 +78,7 @@ func main() {
 		os.Exit(runHelper(*helperSocket))
 	}
 	if *updateCheck || *updateApply {
-		os.Exit(runUpdate(*updateApply, *updateRepo, version))
+		os.Exit(runUpdate(*updateApply, *updateRepo, version, *listenAddr, *tlsCert != "" || *tlsKey != "", *updateHealthTO))
 	}
 
 	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
@@ -322,7 +323,7 @@ func scheme(tls bool) string {
 // runUpdate is the command-line half of the updater: it works without libvirt,
 // without the data directory and without the panel, which is what lets a root
 // systemd timer call it.
-func runUpdate(apply bool, repo, current string) int {
+func runUpdate(apply bool, repo, current, listen string, useTLS bool, healthTimeout time.Duration) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
 
@@ -358,12 +359,60 @@ func runUpdate(apply bool, repo, current string) int {
 		log.Printf("скачивание: %v", err)
 		return 1
 	}
-	if err := update.Install(ctx, storage.ExecHost{}, path); err != nil {
-		log.Printf("установка: %v", err)
+
+	// dpkg returning zero only means the files were unpacked: whether the new
+	// version actually serves is a different question, and a broken release used
+	// to leave the panel dead with no way back.
+	binary, err := os.Executable()
+	if err != nil {
+		log.Printf("не удалось определить путь к исполняемому файлу: %v", err)
 		return 1
 	}
-	log.Printf("обновление до %s установлено, сервис перезапущен", update.Version(rel.Tag))
+	health := healthChecker(listenURL(listen, useTLS))
+	if err := update.InstallChecked(ctx, storage.ExecHost{}, path, binary,
+		filepath.Join(dir, "atom-virt.previous"), health, healthTimeout); err != nil {
+		log.Printf("обновление: %v", err)
+		return 1
+	}
+	log.Printf("обновление до %s установлено и проверено", update.Version(rel.Tag))
 	return 0
+}
+
+// listenURL turns the listen address into a URL the health check can call.
+func listenURL(addr string, tls bool) string {
+	scheme := "http"
+	if tls {
+		scheme = "https"
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return scheme + "://" + addr + "/api/v1/health"
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return scheme + "://" + net.JoinHostPort(host, port) + "/api/v1/health"
+}
+
+// healthChecker polls the running service. A 200 from /api/v1/health means the
+// process is up and has its metadata loaded.
+func healthChecker(url string) update.HealthChecker {
+	client := &http.Client{Timeout: 3 * time.Second}
+	return func(ctx context.Context) error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("health вернул %d", resp.StatusCode)
+		}
+		return nil
+	}
 }
 
 // attachDatastores reconnects iSCSI datastores after a restart. It runs in the

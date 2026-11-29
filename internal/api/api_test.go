@@ -2291,6 +2291,19 @@ func TestTicketExpires(t *testing.T) {
 	}
 }
 
+// TestUpdateApplyIsRefusedFromThePanel pins the deliberate limit: a process
+// cannot verify the version that replaces it, so the checked path is the CLI.
+func TestUpdateApplyIsRefusedFromThePanel(t *testing.T) {
+	client := update.New("owner/repo")
+	client.BaseURL = "http://127.0.0.1:1" // never reached: the answer comes first
+	h := newHarnessOpts(t, "", nil, client)
+
+	code, body := h.do(t, http.MethodPost, "/api/v1/update", nil)
+	if code != http.StatusConflict {
+		t.Fatalf("panel-side install: want 409, got %d (%v)", code, body)
+	}
+}
+
 func TestTemplateISO(t *testing.T) {
 	h := newHarness(t, "")
 

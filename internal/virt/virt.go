@@ -161,20 +161,23 @@ type Domain struct {
 	MaxMemoryMiB int    `json:"max_memory_mib,omitempty"`
 	// MemoryCurrentMiB is what the guest has right now; after a hot-add it is
 	// larger than the size the machine booted with.
-	MemoryCurrentMiB int         `json:"memory_current_mib,omitempty"`
-	Persistent       bool        `json:"persistent"`
-	Autostart        bool        `json:"autostart"`
-	Disks            []Disk      `json:"disks,omitempty"`
-	Interfaces       []Interface `json:"interfaces,omitempty"`
-	ISO              string      `json:"iso,omitempty"`
-	Firmware         string      `json:"firmware,omitempty"`
-	SecureBoot       bool        `json:"secure_boot,omitempty"`
-	TPM              bool        `json:"tpm,omitempty"`
-	PinCPUs          string      `json:"pin_cpus,omitempty"`
-	HugePages        bool        `json:"hugepages,omitempty"`
-	NUMANode         string      `json:"numa_node,omitempty"`
-	HostDevices      []string    `json:"hostdevices,omitempty"`
-	Console          *Console    `json:"console,omitempty"`
+	MemoryCurrentMiB int `json:"memory_current_mib,omitempty"`
+	// Resource caps: a percentage of one core, and a hard memory limit in MiB.
+	CPUQuotaPercent int         `json:"cpu_quota_percent,omitempty"`
+	MemHardLimitMiB int         `json:"mem_hard_limit_mib,omitempty"`
+	Persistent      bool        `json:"persistent"`
+	Autostart       bool        `json:"autostart"`
+	Disks           []Disk      `json:"disks,omitempty"`
+	Interfaces      []Interface `json:"interfaces,omitempty"`
+	ISO             string      `json:"iso,omitempty"`
+	Firmware        string      `json:"firmware,omitempty"`
+	SecureBoot      bool        `json:"secure_boot,omitempty"`
+	TPM             bool        `json:"tpm,omitempty"`
+	PinCPUs         string      `json:"pin_cpus,omitempty"`
+	HugePages       bool        `json:"hugepages,omitempty"`
+	NUMANode        string      `json:"numa_node,omitempty"`
+	HostDevices     []string    `json:"hostdevices,omitempty"`
+	Console         *Console    `json:"console,omitempty"`
 }
 
 // Snapshot is a named restore point of a domain.
@@ -249,6 +252,10 @@ type Spec struct {
 	// which is what makes them back up and restore like any other data.
 	NVRAMPath    string
 	TPMSourceDir string
+	// CPUQuotaPercent caps how much of a core the machine may use; zero means no
+	// cap. MemHardLimitMiB caps the guest's memory hard limit; zero means none.
+	CPUQuotaPercent int
+	MemHardLimitMiB int
 }
 
 // NamePattern is the set of names atom-virt accepts. Names end up in file
@@ -430,6 +437,10 @@ type Backend interface {
 	// it off for machines it manages, because the ordered boot sequence lives in
 	// the panel; leaving both on would start a machine twice.
 	SetAutostart(ctx context.Context, name string, on bool) error
+
+	// DumpMemory writes the guest's memory to path, for a crash or forensic
+	// analysis. It needs a running machine.
+	DumpMemory(ctx context.Context, name, path string) error
 
 	// SetResources changes vCPU count and memory of a machine without a reboot.
 	// It only works upwards and only within the MaxVCPUs/MaxMemoryMiB declared at

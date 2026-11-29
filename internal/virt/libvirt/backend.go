@@ -221,6 +221,26 @@ func (b *Backend) Create(ctx context.Context, spec virt.Spec) (virt.Domain, erro
 }
 
 // DefineExisting implements virt.Backend.
+// DumpMemory writes the guest's memory to path. The raw format is what crash
+// analysis tools expect; a kdump-compressed image would need their tooling.
+func (b *Backend) DumpMemory(ctx context.Context, name, path string) error {
+	b.mu.Lock()
+	dom, err := b.lookup(name)
+	b.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	defer dom.Free()
+
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	if err := dom.CoreDumpWithFormat(path, lv.DOMAIN_CORE_DUMP_FORMAT_RAW, 0); err != nil {
+		return fmt.Errorf("dump memory %s: %w", name, err)
+	}
+	return nil
+}
+
 // SetResources grows vCPUs and memory of a running domain.
 //
 // LIVE changes the running guest, CONFIG makes it survive a reboot: doing only
@@ -1467,6 +1487,15 @@ func (d domainDesc) hostDevices() []string {
 			trimHex(a.Domain, 4), trimHex(a.Bus, 2), trimHex(a.Slot, 2), trimHex(a.Function, 1)))
 	}
 	return out
+}
+
+// cpuQuotaPercent turns libvirt's quota/period pair back into a percentage of
+// one core.
+func (d domainDesc) cpuQuotaPercent() int {
+	if d.CPUTune.Quota <= 0 || d.CPUTune.Period <= 0 {
+		return 0
+	}
+	return int(d.CPUTune.Quota * 100 / d.CPUTune.Period)
 }
 
 // trimHex turns "0x01" into a fixed-width address component.

@@ -821,6 +821,34 @@ curl -X POST -H "Authorization: Bearer $T" -H 'Content-Type: application/json' \
 - `memory_at_boot_mib` — с чем гость загрузился;
 - `memory_current_mib` — сколько он видит сейчас (libvirt `currentMemory`).
 
+## Квоты, дамп памяти и типы инстансов
+
+**Квоты** ограничивают одного гостя, чтобы он не съел хост:
+
+```json
+{"name":"capped","template":"debian-12","cpu_quota_percent":50,"mem_hard_limit_mib":512}
+```
+
+- `cpu_quota_percent` — доля одного ядра (`<quota>`/`<period>` в cputune: 50% = половина ядра);
+- `mem_hard_limit_mib` — жёсткий предел памяти (`memtune/hard_limit`).
+
+Оба живут рядом с pinning в одном `<cputune>`, поэтому панель выводит их вместе: одно без
+другого не затирается.
+
+**Дамп памяти** — `POST /api/v1/vms/{имя}/dump` пишет образ памяти гостя в
+`<data>/dumps/<имя>-<время>.dump`. Снимается только с работающей машины и **не**
+останавливает её: дамп живой, а не аварийный, и панель так и пишет.
+
+**Типы инстансов** — каталог именованных размеров отдельно от образов:
+
+```sh
+curl -X POST .../instancetypes -d '{"name":"small","vcpus":1,"memory_mib":512}'
+curl -X POST .../vms -d '{"name":"web","template":"debian-12","instance_type":"small"}'
+```
+
+Явные `vcpus`/`memory_mib` в запросе побеждают тип — оператор всегда может отступить от
+каталога, не заводя новый тип. Удалённый тип перестаёт приниматься при создании (400).
+
 ## AppArmor
 
 Профиль libvirt пускает QEMU только в `/var/lib/libvirt/images`. Датастор в другом месте

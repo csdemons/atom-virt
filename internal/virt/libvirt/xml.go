@@ -63,12 +63,23 @@ func buildDomainXMLWithType(spec virt.Spec, domainType string) string {
 	} else {
 		fmt.Fprintf(&b, "  <vcpu placement='static'>%d</vcpu>\n", spec.VCPUs)
 	}
-	if len(pinned) > 0 {
+	// cputune carries two different things: where the vCPUs run (pinning) and how
+	// much they may use (quota). Both live in the same element, so it is emitted
+	// when either is set.
+	if len(pinned) > 0 || spec.CPUQuotaPercent > 0 {
 		b.WriteString("  <cputune>\n")
-		for i := 0; i < spec.VCPUs; i++ {
+		for i := 0; i < spec.VCPUs && len(pinned) > 0; i++ {
 			fmt.Fprintf(&b, "    <vcpupin vcpu='%d' cpuset='%d'/>\n", i, pinned[i%len(pinned)])
 		}
+		if spec.CPUQuotaPercent > 0 {
+			// A quote of one core over a 100 ms period: 50% is half a core.
+			quota := 1000 * spec.CPUQuotaPercent
+			fmt.Fprintf(&b, "    <quota>%d</quota>\n    <period>100000</period>\n", quota)
+		}
 		b.WriteString("  </cputune>\n")
+	}
+	if spec.MemHardLimitMiB > 0 {
+		fmt.Fprintf(&b, "  <memtune>\n    <hard_limit unit='MiB'>%d</hard_limit>\n  </memtune>\n", spec.MemHardLimitMiB)
 	}
 	if spec.NUMANode != "" {
 		fmt.Fprintf(&b, "  <numatune>\n    <memory mode='strict' nodeset='%s'/>\n  </numatune>\n", esc(spec.NUMANode))

@@ -25,6 +25,9 @@ type updateVMRequest struct {
 	// PCI is the passthrough list: nil keeps what the machine has, an explicit
 	// list replaces it, an empty list detaches everything.
 	PCI *[]string `json:"pci"`
+	// Resource caps; zero removes the cap.
+	CPUQuotaPercent int `json:"cpu_quota_percent"`
+	MemHardLimitMiB int `json:"mem_hard_limit_mib"`
 }
 
 type extraDisk struct {
@@ -95,18 +98,20 @@ func (s *Server) handleUpdateVM(w http.ResponseWriter, r *http.Request, name str
 
 	vm, _ := s.st.GetVM(name)
 	spec := virt.Spec{
-		Name:       name,
-		MemoryMiB:  memory,
-		VCPUs:      vcpus,
-		DiskPath:   d.Disks[0].Path,
-		DiskFormat: d.Disks[0].Format,
-		ISO:        iso,
-		Firmware:   d.Firmware,
-		SecureBoot: d.SecureBoot,
-		TPM:        d.TPM,
-		PinCPUs:    d.PinCPUs,
-		HugePages:  d.HugePages,
-		NUMANode:   d.NUMANode,
+		Name:            name,
+		MemoryMiB:       memory,
+		VCPUs:           vcpus,
+		DiskPath:        d.Disks[0].Path,
+		DiskFormat:      d.Disks[0].Format,
+		ISO:             iso,
+		Firmware:        d.Firmware,
+		SecureBoot:      d.SecureBoot,
+		TPM:             d.TPM,
+		PinCPUs:         d.PinCPUs,
+		HugePages:       d.HugePages,
+		NUMANode:        d.NUMANode,
+		CPUQuotaPercent: req.CPUQuotaPercent,
+		MemHardLimitMiB: req.MemHardLimitMiB,
 	}
 	if spec.DiskFormat == "" {
 		spec.DiskFormat = "qcow2"
@@ -205,6 +210,8 @@ func (s *Server) handleUpdateVM(w http.ResponseWriter, r *http.Request, name str
 	// everything else.
 	if vm.Name != "" {
 		vm.MemoryMiB = memory
+		vm.CPUQuotaPercent = req.CPUQuotaPercent
+		vm.MemHardLimitMiB = req.MemHardLimitMiB
 		vm.VCPUs = vcpus
 		if putErr := s.st.PutVM(vm); putErr != nil {
 			s.finishTask(task, putErr)

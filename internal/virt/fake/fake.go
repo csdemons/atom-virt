@@ -121,15 +121,17 @@ func (b *Backend) Create(ctx context.Context, spec virt.Spec) (virt.Domain, erro
 			Path:   spec.DiskPath,
 			Format: spec.DiskFormat,
 		}},
-		Interfaces:  []virt.Interface{{MAC: mac, Bridge: spec.Bridge, Network: spec.Network, Model: "virtio"}},
-		ISO:         spec.ISO,
-		Firmware:    spec.Firmware,
-		SecureBoot:  spec.SecureBoot,
-		TPM:         spec.TPM,
-		PinCPUs:     spec.PinCPUs,
-		HugePages:   spec.HugePages,
-		NUMANode:    spec.NUMANode,
-		HostDevices: spec.HostDevices,
+		Interfaces:      []virt.Interface{{MAC: mac, Bridge: spec.Bridge, Network: spec.Network, Model: "virtio"}},
+		ISO:             spec.ISO,
+		Firmware:        spec.Firmware,
+		SecureBoot:      spec.SecureBoot,
+		TPM:             spec.TPM,
+		PinCPUs:         spec.PinCPUs,
+		HugePages:       spec.HugePages,
+		NUMANode:        spec.NUMANode,
+		HostDevices:     spec.HostDevices,
+		CPUQuotaPercent: spec.CPUQuotaPercent,
+		MemHardLimitMiB: spec.MemHardLimitMiB,
 	}
 	b.domains[spec.Name] = d
 	return clone(*d), nil
@@ -139,6 +141,23 @@ func (b *Backend) Create(ctx context.Context, spec virt.Spec) (virt.Domain, erro
 // SetResources changes vCPU and memory of a running machine, mirroring what
 // libvirt's live+config flags do. It refuses to shrink: vCPU unplug needs guest
 // cooperation, and silently pretending would be worse than saying no.
+// DumpMemory writes a small stand-in for a memory dump.
+func (b *Backend) DumpMemory(ctx context.Context, name, path string) error {
+	b.mu.Lock()
+	d, ok := b.domains[name]
+	b.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("%w: %s", virt.ErrNotFound, name)
+	}
+	if d.State != virt.StateRunning {
+		return fmt.Errorf("%w: machine must be running", virt.ErrInvalidState)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, []byte("fake memory dump of "+name), 0o644)
+}
+
 // SetState forces a domain state. It exists for tests: crashing a machine on
 // demand is the only way to exercise the rerun-on-failure watchdog.
 func (b *Backend) SetState(name string, state virt.State) error {
@@ -237,6 +256,8 @@ func (b *Backend) Update(ctx context.Context, spec virt.Spec) (virt.Domain, erro
 	cur.Disks = disks
 	cur.Interfaces = ifaces
 	cur.HostDevices = spec.HostDevices
+	cur.CPUQuotaPercent = spec.CPUQuotaPercent
+	cur.MemHardLimitMiB = spec.MemHardLimitMiB
 	cur.ISO = spec.ISO
 	cur.Firmware = spec.Firmware
 	cur.SecureBoot = spec.SecureBoot
@@ -324,21 +345,23 @@ func (b *Backend) DefineExisting(ctx context.Context, spec virt.Spec) (virt.Doma
 		mac = randomMAC()
 	}
 	d := &virt.Domain{
-		Name:        spec.Name,
-		UUID:        randomUUID(),
-		State:       virt.StateShutoff,
-		MemoryMiB:   spec.MemoryMiB,
-		VCPUs:       spec.VCPUs,
-		Persistent:  true,
-		Disks:       disksFromSpec(spec),
-		Interfaces:  ifacesFromSpec(spec, mac),
-		Firmware:    spec.Firmware,
-		SecureBoot:  spec.SecureBoot,
-		TPM:         spec.TPM,
-		PinCPUs:     spec.PinCPUs,
-		HugePages:   spec.HugePages,
-		NUMANode:    spec.NUMANode,
-		HostDevices: spec.HostDevices,
+		Name:            spec.Name,
+		UUID:            randomUUID(),
+		State:           virt.StateShutoff,
+		MemoryMiB:       spec.MemoryMiB,
+		VCPUs:           spec.VCPUs,
+		Persistent:      true,
+		Disks:           disksFromSpec(spec),
+		Interfaces:      ifacesFromSpec(spec, mac),
+		Firmware:        spec.Firmware,
+		SecureBoot:      spec.SecureBoot,
+		TPM:             spec.TPM,
+		PinCPUs:         spec.PinCPUs,
+		HugePages:       spec.HugePages,
+		NUMANode:        spec.NUMANode,
+		HostDevices:     spec.HostDevices,
+		CPUQuotaPercent: spec.CPUQuotaPercent,
+		MemHardLimitMiB: spec.MemHardLimitMiB,
 	}
 	b.domains[spec.Name] = d
 	return clone(*d), nil

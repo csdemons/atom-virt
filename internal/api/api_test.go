@@ -2471,6 +2471,109 @@ func TestMemoryStatusShowsBootAndCurrent(t *testing.T) {
 	}
 }
 
+// TestQuotas covers the caps an operator sets to stop one guest from eating the
+// host: a share of a core and a memory hard limit.
+func TestQuotas(t *testing.T) {
+	h := newHarness(t, "")
+	code, vm := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "capped", "template": "debian-12",
+		"cpu_quota_percent": 50, "mem_hard_limit_mib": 512,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create: want 201, got %d (%v)", code, vm)
+	}
+	if vm["cpu_quota_percent"] != float64(50) || vm["mem_hard_limit_mib"] != float64(512) {
+		t.Fatalf("caps not stored: %v", vm)
+	}
+}
+
+// TestMemoryDump checks the forensic path: a running machine can be dumped, a
+// stopped one cannot.
+func TestMemoryDump(t *testing.T) {
+	h := newHarness(t, "")
+	h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "dump-me", "template": "debian-12",
+	})
+
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms/dump-me/dump", nil); code != http.StatusConflict {
+		t.Fatalf("dump of a stopped machine: want 409, got %d", code)
+	}
+
+	h.do(t, http.MethodPost, "/api/v1/vms/dump-me/start", nil)
+	code, body := h.do(t, http.MethodPost, "/api/v1/vms/dump-me/dump", nil)
+	if code != http.StatusCreated {
+		t.Fatalf("dump: want 201, got %d (%v)", code, body)
+	}
+	path, _ := body["path"].(string)
+	if path == "" {
+		t.Fatalf("no path in %v", body)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("dump file missing: %v", err)
+	}
+	if len(raw) == 0 {
+		t.Fatal("dump file is empty")
+	}
+}
+
+// TestInstanceTypes covers the size catalog: a named shape, used when a machine
+// is created, with explicit numbers still winning.
+func TestInstanceTypes(t *testing.T) {
+	h := newHarness(t, "")
+
+	code, created := h.do(t, http.MethodPost, "/api/v1/instancetypes", map[string]interface{}{
+		"name": "small", "vcpus": 1, "memory_mib": 512,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create type: want 201, got %d (%v)", code, created)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/instancetypes", map[string]interface{}{
+		"name": "Small!", "vcpus": 1, "memory_mib": 512,
+	}); code != http.StatusBadRequest {
+		t.Fatalf("bad name: want 400, got %d", code)
+	}
+
+	code, vm := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "from-class", "template": "debian-12", "instance_type": "small",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create from class: want 201, got %d (%v)", code, vm)
+	}
+	if vm["vcpus"] != float64(1) || vm["memory_mib"] != float64(512) {
+		t.Fatalf("the class was not applied: %v", vm)
+	}
+
+	// Explicit numbers win over the class.
+	code, vm = h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "override", "template": "debian-12", "instance_type": "small",
+		"vcpus": 4, "memory_mib": 4096,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("override: want 201, got %d", code)
+	}
+	if vm["vcpus"] != float64(4) || vm["memory_mib"] != float64(4096) {
+		t.Fatalf("explicit numbers were overridden by the class: %v", vm)
+	}
+
+	code, list := h.do(t, http.MethodGet, "/api/v1/instancetypes", nil)
+	if code != http.StatusOK {
+		t.Fatalf("list: want 200, got %d", code)
+	}
+	if types, _ := list["instance_types"].([]interface{}); len(types) != 1 {
+		t.Fatalf("unexpected catalog: %v", list)
+	}
+
+	if code, _ := h.do(t, http.MethodDelete, "/api/v1/instancetypes/small", nil); code != http.StatusNoContent {
+		t.Fatalf("delete: want 204, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "unknown-class", "template": "debian-12", "instance_type": "small",
+	}); code != http.StatusBadRequest {
+		t.Fatalf("deleted class: want 400, got %d", code)
+	}
+}
+
 func TestTemplateISO(t *testing.T) {
 	h := newHarness(t, "")
 

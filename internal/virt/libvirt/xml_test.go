@@ -280,6 +280,29 @@ func TestBuildDomainXMLOwnsState(t *testing.T) {
 	}
 }
 
+// TestBuildDomainXMLQuotas pins the cputune/memtune shape: a percentage of one
+// core over a 100 ms period, and a hard limit in MiB.
+func TestBuildDomainXMLQuotas(t *testing.T) {
+	spec := baseSpec()
+	spec.VCPUs = 2
+	spec.CPUQuotaPercent = 50
+	spec.MemHardLimitMiB = 1536
+	xml := buildDomainXML(spec)
+
+	if !strings.Contains(xml, "<quota>50000</quota>") || !strings.Contains(xml, "<period>100000</period>") {
+		t.Fatalf("quota not rendered as a share of a core:\n%s", xml)
+	}
+	if !strings.Contains(xml, "<hard_limit unit='MiB'>1536</hard_limit>") {
+		t.Fatalf("memory hard limit missing:\n%s", xml)
+	}
+	// Pinning and quota share the element, and both must survive together.
+	spec.PinCPUs = "0"
+	both := buildDomainXML(spec)
+	if !strings.Contains(both, "<vcpupin vcpu='0' cpuset='0'/>") || !strings.Contains(both, "<quota>50000</quota>") {
+		t.Fatalf("pinning and quota must coexist:\n%s", both)
+	}
+}
+
 func TestBuildDomainXMLBootOrder(t *testing.T) {
 	spec := baseSpec()
 	spec.ISO = "/srv/iso/debian.iso"

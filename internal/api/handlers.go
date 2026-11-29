@@ -177,6 +177,8 @@ func (s *Server) routeVMs(w http.ResponseWriter, r *http.Request, seg []string) 
 			s.handleBackupVM(w, r, name)
 		case "autostart":
 			s.handleVMAutostart(w, r, name)
+		case "dump":
+			s.handleDumpVM(w, r, name)
 		case "runstrategy":
 			s.handleRunStrategy(w, r, name)
 		case "hotplug":
@@ -347,6 +349,11 @@ type createVMRequest struct {
 	Bridge      string `json:"bridge"`
 	// PCI is the list of host PCI addresses to pass through (0000:01:00.0).
 	PCI []string `json:"pci"`
+	// Resource caps: a percentage of one core and a memory hard limit.
+	CPUQuotaPercent int `json:"cpu_quota_percent"`
+	MemHardLimitMiB int `json:"mem_hard_limit_mib"`
+	// InstanceType names a size class from the catalog; explicit numbers win.
+	InstanceType string `json:"instance_type"`
 }
 
 func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
@@ -380,6 +387,21 @@ func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 	vcpus := req.VCPUs
 	if vcpus == 0 {
 		vcpus = tpl.VCPUs
+	}
+	// A size class wins over the template defaults, but explicit numbers still
+	// win over the class: the operator's own value is the last word.
+	if req.InstanceType != "" {
+		class, ok := s.st.GetInstanceType(req.InstanceType)
+		if !ok {
+			s.failf(w, http.StatusBadRequest, "invalid", "тип инстанса %s не найден", req.InstanceType)
+			return
+		}
+		if req.VCPUs == 0 {
+			vcpus = class.VCPUs
+		}
+		if req.MemoryMiB == 0 {
+			mem = class.MemoryMiB
+		}
 	}
 	diskGiB := req.DiskGiB
 	if diskGiB == 0 {
@@ -420,26 +442,28 @@ func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 
 	maxVCPUs, maxMemoryMiB := headroom(vcpus, mem)
 	spec := virt.Spec{
-		Name:         req.Name,
-		MemoryMiB:    mem,
-		VCPUs:        vcpus,
-		BaseImage:    tpl.BaseImage,
-		BaseFormat:   format,
-		DiskPath:     filepath.Join(dsCfg.Path, req.Name+".qcow2"),
-		DiskFormat:   "qcow2",
-		DiskSizeGiB:  diskGiB,
-		Network:      network,
-		Bridge:       req.Bridge,
-		ISO:          tpl.ISO,
-		Firmware:     firmware,
-		SecureBoot:   tpl.SecureBoot,
-		TPM:          tpl.TPM,
-		PinCPUs:      tpl.PinCPUs,
-		HugePages:    tpl.HugePages,
-		NUMANode:     tpl.NUMANode,
-		HostDevices:  req.PCI,
-		MaxVCPUs:     maxVCPUs,
-		MaxMemoryMiB: maxMemoryMiB,
+		Name:            req.Name,
+		MemoryMiB:       mem,
+		VCPUs:           vcpus,
+		BaseImage:       tpl.BaseImage,
+		BaseFormat:      format,
+		DiskPath:        filepath.Join(dsCfg.Path, req.Name+".qcow2"),
+		DiskFormat:      "qcow2",
+		DiskSizeGiB:     diskGiB,
+		Network:         network,
+		Bridge:          req.Bridge,
+		ISO:             tpl.ISO,
+		Firmware:        firmware,
+		SecureBoot:      tpl.SecureBoot,
+		TPM:             tpl.TPM,
+		PinCPUs:         tpl.PinCPUs,
+		HugePages:       tpl.HugePages,
+		NUMANode:        tpl.NUMANode,
+		HostDevices:     req.PCI,
+		MaxVCPUs:        maxVCPUs,
+		MaxMemoryMiB:    maxMemoryMiB,
+		CPUQuotaPercent: req.CPUQuotaPercent,
+		MemHardLimitMiB: req.MemHardLimitMiB,
 	}
 	if err := s.attachVMState(&spec, req.Name); err != nil {
 		s.fail(w, err)
@@ -471,22 +495,24 @@ func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 	}
 
 	meta := store.VM{
-		Name:        req.Name,
-		Template:    req.Template,
-		Description: req.Description,
-		Owner:       req.Owner,
-		MemoryMiB:   mem,
-		VCPUs:       vcpus,
-		Datastore:   dsName,
-		Firmware:    tpl.Firmware,
-		SecureBoot:  tpl.SecureBoot,
-		TPM:         tpl.TPM,
-		PinCPUs:     tpl.PinCPUs,
-		HugePages:   tpl.HugePages,
-		NUMANode:    tpl.NUMANode,
-		DiskPath:    spec.DiskPath,
-		DiskFormat:  spec.DiskFormat,
-		CreatedAt:   time.Now().UTC(),
+		Name:            req.Name,
+		Template:        req.Template,
+		Description:     req.Description,
+		Owner:           req.Owner,
+		MemoryMiB:       mem,
+		VCPUs:           vcpus,
+		Datastore:       dsName,
+		Firmware:        tpl.Firmware,
+		SecureBoot:      tpl.SecureBoot,
+		TPM:             tpl.TPM,
+		PinCPUs:         tpl.PinCPUs,
+		HugePages:       tpl.HugePages,
+		NUMANode:        tpl.NUMANode,
+		DiskPath:        spec.DiskPath,
+		DiskFormat:      spec.DiskFormat,
+		CPUQuotaPercent: req.CPUQuotaPercent,
+		MemHardLimitMiB: req.MemHardLimitMiB,
+		CreatedAt:       time.Now().UTC(),
 	}
 	if err := s.st.PutVM(meta); err != nil {
 		s.finishTask(task, err)

@@ -60,6 +60,10 @@ type VM struct {
 	// configured size and can grow; after a hot-plug the two differ, and saying
 	// so is more honest than showing one number.
 	MemoryAtBootMiB int `json:"memory_at_boot_mib,omitempty"`
+	// Resource caps, in the units operators think in: a percentage of one core
+	// and MiB of memory.
+	CPUQuotaPercent int `json:"cpu_quota_percent,omitempty"`
+	MemHardLimitMiB int `json:"mem_hard_limit_mib,omitempty"`
 }
 
 // Template is a base image plus the defaults for VMs created from it.
@@ -149,13 +153,16 @@ type Task struct {
 const maxTasks = 500
 
 type document struct {
-	Version    int              `json:"version"`
-	VMs        []VM             `json:"vms"`
-	Templates  []Template       `json:"templates"`
-	Datastores []storage.Config `json:"datastores"`
-	Users      []User           `json:"users"`
-	Schedules  []Schedule       `json:"schedules"`
-	Tasks      []Task           `json:"tasks"`
+	Version   int        `json:"version"`
+	VMs       []VM       `json:"vms"`
+	Templates []Template `json:"templates"`
+	// InstanceTypes are named size classes, kept apart from the image so a
+	// template does not have to be duplicated for every combination.
+	InstanceTypes []InstanceType   `json:"instance_types,omitempty"`
+	Datastores    []storage.Config `json:"datastores"`
+	Users         []User           `json:"users"`
+	Schedules     []Schedule       `json:"schedules"`
+	Tasks         []Task           `json:"tasks"`
 	// Maintenance blocks anything that starts a machine. It lives with the data
 	// so a restart cannot silently lift it.
 	Maintenance       bool   `json:"maintenance,omitempty"`
@@ -291,6 +298,67 @@ func (s *Store) DeleteVM(name string) error {
 		}
 	}
 	return fmt.Errorf("%w: vm %s", ErrNotFound, name)
+}
+
+// InstanceType is a named size class: a shape a machine can be created with,
+// independent of the image it boots.
+type InstanceType struct {
+	Name        string `json:"name"`
+	VCPUs       int    `json:"vcpus"`
+	MemoryMiB   int    `json:"memory_mib"`
+	Description string `json:"description,omitempty"`
+}
+
+// ListInstanceTypes returns the catalog sorted by name.
+func (s *Store) ListInstanceTypes() []InstanceType {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	out := append([]InstanceType(nil), s.doc.InstanceTypes...)
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// GetInstanceType returns one size class.
+func (s *Store) GetInstanceType(name string) (InstanceType, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, t := range s.doc.InstanceTypes {
+		if t.Name == name {
+			return t, true
+		}
+	}
+	return InstanceType{}, false
+}
+
+// PutInstanceType creates or replaces a size class.
+func (s *Store) PutInstanceType(t InstanceType) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for i := range s.doc.InstanceTypes {
+		if s.doc.InstanceTypes[i].Name == t.Name {
+			s.doc.InstanceTypes[i] = t
+			return s.saveLocked()
+		}
+	}
+	s.doc.InstanceTypes = append(s.doc.InstanceTypes, t)
+	return s.saveLocked()
+}
+
+// DeleteInstanceType removes a size class.
+func (s *Store) DeleteInstanceType(name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for i := range s.doc.InstanceTypes {
+		if s.doc.InstanceTypes[i].Name == name {
+			s.doc.InstanceTypes = append(s.doc.InstanceTypes[:i], s.doc.InstanceTypes[i+1:]...)
+			return s.saveLocked()
+		}
+	}
+	return ErrNotFound
 }
 
 // ListTemplates returns all templates sorted by name.

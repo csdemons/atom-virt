@@ -1364,15 +1364,16 @@ func mapState(s lv.DomainState) virt.State {
 // --- domain XML parsing -----------------------------------------------------
 
 type domainDesc struct {
-	XMLName      xml.Name   `xml:"domain"`
-	Name         string     `xml:"name"`
-	UUID         string     `xml:"uuid"`
-	CreationTime string     `xml:"creationTime"`
-	Memory       memValue   `xml:"memory"`
-	MaxMemory    memValue   `xml:"maxMemory"`
-	VCPU         vcpuDesc   `xml:"vcpu"`
-	Devices      devicesXML `xml:"devices"`
-	OS           struct {
+	XMLName       xml.Name   `xml:"domain"`
+	Name          string     `xml:"name"`
+	UUID          string     `xml:"uuid"`
+	CreationTime  string     `xml:"creationTime"`
+	Memory        memValue   `xml:"memory"`
+	CurrentMemory memValue   `xml:"currentMemory"`
+	MaxMemory     memValue   `xml:"maxMemory"`
+	VCPU          vcpuDesc   `xml:"vcpu"`
+	Devices       devicesXML `xml:"devices"`
+	OS            struct {
 		Firmware string `xml:"firmware,attr"`
 		Loader   struct {
 			Secure string `xml:"secure,attr"`

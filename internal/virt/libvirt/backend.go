@@ -1289,24 +1289,27 @@ func (b *Backend) describe(d *lv.Domain) (virt.Domain, error) {
 	p := parseDomainXML(desc)
 
 	dom := virt.Domain{
-		Name:         name,
-		UUID:         uuid,
-		State:        mapState(st),
-		MemoryMiB:    p.Memory.MiB(),
-		VCPUs:        p.vcpus(),
-		MaxVCPUs:     p.maxVCPUs(),
-		MaxMemoryMiB: p.MaxMemory.MiB(),
-		Persistent:   true,
-		Disks:        p.disks(),
-		Interfaces:   p.interfaces(),
-		ISO:          p.isoPath(),
-		Firmware:     p.firmware(),
-		SecureBoot:   p.secureBoot(),
-		TPM:          p.hasTPM(),
-		PinCPUs:      p.pinCPUs(),
-		HostDevices:  p.hostDevices(),
-		HugePages:    p.hugePages(),
-		NUMANode:     p.numaNode(),
+		Name:             name,
+		UUID:             uuid,
+		State:            mapState(st),
+		MemoryMiB:        p.Memory.MiB(),
+		VCPUs:            p.vcpus(),
+		MaxVCPUs:         p.maxVCPUs(),
+		MaxMemoryMiB:     p.MaxMemory.MiB(),
+		MemoryCurrentMiB: p.CurrentMemory.MiB(),
+		CPUQuotaPercent:  p.cpuQuotaPercent(),
+		MemHardLimitMiB:  p.MemTune.HardLimit.MiB(),
+		Persistent:       true,
+		Disks:            p.disks(),
+		Interfaces:       p.interfaces(),
+		ISO:              p.isoPath(),
+		Firmware:         p.firmware(),
+		SecureBoot:       p.secureBoot(),
+		TPM:              p.hasTPM(),
+		PinCPUs:          p.pinCPUs(),
+		HostDevices:      p.hostDevices(),
+		HugePages:        p.hugePages(),
+		NUMANode:         p.numaNode(),
 	}
 	if autostart, err := d.GetAutostart(); err == nil {
 		dom.Autostart = autostart
@@ -1387,7 +1390,12 @@ type domainDesc struct {
 		VCPUPin []struct {
 			Cpuset string `xml:"cpuset,attr"`
 		} `xml:"vcpupin"`
+		Quota  int64 `xml:"quota"`
+		Period int64 `xml:"period"`
 	} `xml:"cputune"`
+	MemTune struct {
+		HardLimit memValue `xml:"hard_limit"`
+	} `xml:"memtune"`
 	NUMATune struct {
 		Memory struct {
 			Nodeset string `xml:"nodeset,attr"`

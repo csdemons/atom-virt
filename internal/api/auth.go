@@ -36,16 +36,23 @@ func (s *Server) authRequired() bool {
 // AuthEnabled reports whether the API requires credentials.
 func (s *Server) AuthEnabled() bool { return s.authRequired() }
 
-// requestToken returns the bearer token, falling back to the query string for
-// websocket and EventSource clients, which cannot set headers.
+// requestToken returns the bearer token. Sockets use one-time tickets instead
+// of a token in the query string: a token there leaks into proxy logs and
+// browser history, and it stays valid.
 func requestToken(r *http.Request) string {
-	if tok := auth.TokenFromHeader(r.Header.Get("Authorization")); tok != "" {
-		return tok
-	}
-	return r.URL.Query().Get("token")
+	return auth.TokenFromHeader(r.Header.Get("Authorization"))
 }
 
 func (s *Server) principal(r *http.Request) (Principal, bool) {
+	// A ticket is a one-shot credential for a socket. An invalid or already used
+	// ticket is a failed login, not a reason to fall through to anonymous.
+	if value := r.URL.Query().Get("ticket"); value != "" {
+		if p, ok := s.tickets.Consume(value); ok {
+			return p, true
+		}
+		return Principal{}, false
+	}
+
 	tok := requestToken(r)
 
 	// The static token is for automation (scripts, monitoring) and always acts
@@ -127,6 +134,8 @@ func (s *Server) routeAuth(w http.ResponseWriter, r *http.Request, seg []string)
 			return
 		}
 		s.handleLogout(w, r)
+	case "ticket":
+		s.handleTicket(w, r)
 	case "me":
 		if r.Method != http.MethodGet {
 			methodNotAllowed(w, "GET")

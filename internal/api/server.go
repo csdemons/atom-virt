@@ -60,6 +60,8 @@ type Deps struct {
 	// DatastoreWait is how long the boot sequence waits for a datastore; zero
 	// keeps the default of two minutes.
 	DatastoreWait time.Duration
+	// TicketTTL shortens the one-time ticket lifetime in tests; zero keeps 30s.
+	TicketTTL time.Duration
 	// VerifyBootWait shortens the restore test in tests; zero keeps the default.
 	VerifyBootWait time.Duration
 	Web            fs.FS
@@ -83,6 +85,7 @@ type Server struct {
 	// verification to count as passed.
 	verifyBootWait time.Duration
 	jobs           *jobs
+	tickets        *tickets
 	helper         *helper.Client
 	web            fs.FS
 	started        time.Time
@@ -124,6 +127,7 @@ func New(cfg Config, d Deps) *Server {
 		web:            d.Web,
 		started:        time.Now(),
 		jobs:           newJobs(),
+		tickets:        newTickets(d.TicketTTL),
 		helper:         d.Helper,
 	}
 }

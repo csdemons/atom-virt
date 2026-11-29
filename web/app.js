@@ -507,12 +507,26 @@ function renderLiveVMs(vms) {
 
 let stream = null;
 
-function connectStream() {
+// ticket fetches a one-time credential for a socket. The token never goes into
+// a URL: a query string ends up in proxy logs and browser history, and it keeps
+// working long after the socket is closed.
+async function socketTicket() {
+  if (!authToken()) return "";
+  try {
+    const data = await api("/auth/ticket", { method: "POST" });
+    return data.ticket || "";
+  } catch (e) {
+    return "";
+  }
+}
+
+async function connectStream() {
   if (stream) return stream;
   const badge = document.getElementById("stream-state");
   if (!badge) return null;
 
-  const url = "/api/v1/stream" + (authToken() ? "?token=" + encodeURIComponent(authToken()) : "");
+  const ticket = await socketTicket();
+  const url = "/api/v1/stream" + (ticket ? "?ticket=" + encodeURIComponent(ticket) : "");
   const source = new EventSource(url);
   stream = source;
 
@@ -1355,7 +1369,7 @@ async function removeTemplate(name) {
 
 let consoleSession = null;
 
-function openConsole(name) {
+async function openConsole(name) {
   const overlay = document.getElementById("console-overlay");
   const canvas = document.getElementById("console-canvas");
   const status = document.getElementById("console-status");
@@ -1363,8 +1377,9 @@ function openConsole(name) {
   status.textContent = "подключение…";
 
   const scheme = location.protocol === "https:" ? "wss://" : "ws://";
+  const ticket = await socketTicket();
   const url = scheme + location.host + "/api/v1/vms/" + encodeURIComponent(name) + "/console/ws" +
-    (token ? "?token=" + encodeURIComponent(token) : "");
+    (ticket ? "?ticket=" + encodeURIComponent(ticket) : "");
 
   if (consoleSession) {
     consoleSession.close();

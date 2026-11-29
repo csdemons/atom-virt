@@ -123,7 +123,13 @@ func newHarness(t *testing.T, token string) *harness {
 	return newHarnessOpts(t, token, nil, nil)
 }
 
-func newHarnessOpts(t *testing.T, token string, directory *auth.LDAP, updater *update.Client) *harness {
+type harnessOption func(*api.Deps)
+
+func withTicketTTL(ttl time.Duration) harnessOption {
+	return func(d *api.Deps) { d.TicketTTL = ttl }
+}
+
+func newHarnessOpts(t *testing.T, token string, directory *auth.LDAP, updater *update.Client, opts ...harnessOption) *harness {
 	t.Helper()
 
 	dir := t.TempDir()
@@ -167,14 +173,7 @@ func newHarnessOpts(t *testing.T, token string, directory *auth.LDAP, updater *u
 
 	hv := fake.New()
 
-	srv := api.New(api.Config{
-		NodeName:        "test-node",
-		DataDir:         dir,
-		Token:           token,
-		ShutdownTimeout: 2 * time.Second,
-		Version:         "test",
-		Privileged:      true,
-	}, api.Deps{
+	deps := api.Deps{
 		Hypervisor:     hv,
 		Store:          st,
 		Hub:            hub,
@@ -186,7 +185,19 @@ func newHarnessOpts(t *testing.T, token string, directory *auth.LDAP, updater *u
 		VerifyBootWait: time.Millisecond,
 		DatastoreWait:  10 * time.Millisecond,
 		Web:            web.Assets,
-	})
+	}
+	for _, opt := range opts {
+		opt(&deps)
+	}
+
+	srv := api.New(api.Config{
+		NodeName:        "test-node",
+		DataDir:         dir,
+		Token:           token,
+		ShutdownTimeout: 2 * time.Second,
+		Version:         "test",
+		Privileged:      true,
+	}, deps)
 
 	ts := httptest.NewServer(srv)
 	t.Cleanup(ts.Close)
@@ -2231,6 +2242,52 @@ func TestHotplug(t *testing.T) {
 		"memory_mib": 512,
 	}); code != http.StatusBadRequest {
 		t.Fatalf("shrinking memory: want 400, got %d", code)
+	}
+}
+
+// TestSocketTickets covers the security reason tickets exist: the token must
+// never travel in a URL, and a ticket must work exactly once.
+func TestSocketTickets(t *testing.T) {
+	const token = "static-token-for-tickets"
+	h := newHarness(t, token)
+
+	// The old way - a token in the query - is gone.
+	if code, _ := h.do(t, http.MethodGet, "/api/v1/vms?token="+token, nil); code != http.StatusUnauthorized {
+		t.Fatalf("token in query: want 401, got %d", code)
+	}
+
+	code, body := h.doAs(t, token, http.MethodPost, "/api/v1/auth/ticket", nil)
+	if code != http.StatusOK {
+		t.Fatalf("issue ticket: want 200, got %d (%v)", code, body)
+	}
+	ticket, _ := body["ticket"].(string)
+	if ticket == "" {
+		t.Fatalf("no ticket in %v", body)
+	}
+
+	if code, _ := h.do(t, http.MethodGet, "/api/v1/vms?ticket="+ticket, nil); code != http.StatusOK {
+		t.Fatalf("first use of a ticket: want 200, got %d", code)
+	}
+	// A leaked ticket is worthless after one use.
+	if code, _ := h.do(t, http.MethodGet, "/api/v1/vms?ticket="+ticket, nil); code != http.StatusUnauthorized {
+		t.Fatalf("second use of a ticket: want 401, got %d", code)
+	}
+}
+
+// TestTicketExpires checks the lifetime: a ticket left in a log is useless
+// after the window.
+func TestTicketExpires(t *testing.T) {
+	const token = "static-token-expiry"
+	h := newHarnessOpts(t, token, nil, nil, withTicketTTL(time.Millisecond))
+
+	_, body := h.doAs(t, token, http.MethodPost, "/api/v1/auth/ticket", nil)
+	ticket, _ := body["ticket"].(string)
+	if ticket == "" {
+		t.Fatalf("no ticket in %v", body)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if code, _ := h.do(t, http.MethodGet, "/api/v1/vms?ticket="+ticket, nil); code != http.StatusUnauthorized {
+		t.Fatalf("expired ticket: want 401, got %d", code)
 	}
 }
 

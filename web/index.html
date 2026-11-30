@@ -63,6 +63,7 @@
       <div class="grid">
         <label>Имя<input name="name" placeholder="web-01" pattern="[a-z0-9][a-z0-9-]*" required></label>
         <label>Шаблон<select name="template" id="template-select" required></select></label>
+        <label>Тип инстанса<select name="instance_type" id="instancetype-select"></select></label>
         <label>Память, МиБ<input name="memory_mib" type="number" min="128" step="128" placeholder="из шаблона"></label>
         <label>vCPU<input name="vcpus" type="number" min="1" max="256" placeholder="из шаблона"></label>
         <label>Диск, ГиБ<input name="disk_gib" type="number" min="1" placeholder="из шаблона"></label>
@@ -85,6 +86,8 @@
         <label>Добавить диск, ГиБ<input name="disk_gib" type="number" min="0" placeholder="0 — не добавлять"></label>
         <label>Добавить сеть<input name="nic" placeholder="имя сети libvirt"></label>
         <label>PCI для проброса<input name="pci" placeholder="0000:01:00.0 через запятую"></label>
+        <label>Квота CPU, % ядра<input name="cpu_quota_percent" type="number" min="0" max="10000" placeholder="0 — без ограничения"></label>
+        <label>Жёсткий предел памяти, МиБ<input name="mem_hard_limit_mib" type="number" min="0" placeholder="0 — без ограничения"></label>
         <label class="inline"><input type="checkbox" name="autostart"> автозапуск при старте хоста</label>
         <label>Порядок запуска<input name="start_order" type="number" min="0" placeholder="0 — первым"></label>
         <label>Задержка после запуска, с<input name="start_delay" type="number" min="0" placeholder="0"></label>

@@ -99,6 +99,7 @@ function renderVMs() {
       }
       if (can("console")) {
         actions.append(el("button", { class: "small ghost", text: "Консоль", onclick: () => openConsole(vm.name) }));
+        actions.append(el("button", { class: "small ghost", text: "Дамп", title: "снять дамп памяти", onclick: () => dumpVM(vm) }));
       }
       if (write) {
         actions.append(el("button", { class: "small ghost", text: "Ресурсы", onclick: () => hotplugVM(vm) }));
@@ -177,6 +178,20 @@ function renderTemplates() {
     select.append(el("option", { value: t.name, text: t.name }));
   }
   if (previous) select.value = previous;
+
+  // The size catalog is optional: an empty option means "take the template's".
+  const types = document.getElementById("instancetype-select");
+  if (types) {
+    const chosen = types.value;
+    types.replaceChildren(el("option", { value: "", text: "из шаблона" }));
+    for (const it of state.instanceTypes || []) {
+      types.append(el("option", {
+        value: it.name,
+        text: it.name + " · " + it.vcpus + " vCPU / " + it.memory_mib + " МиБ",
+      }));
+    }
+    if (chosen) types.value = chosen;
+  }
 }
 
 function renderNetworks() {
@@ -212,6 +227,20 @@ function renderNetworks() {
     select.append(el("option", { value: n.name, text: label }));
   }
   if (previous) select.value = previous;
+
+  // The size catalog is optional: an empty option means "take the template's".
+  const types = document.getElementById("instancetype-select");
+  if (types) {
+    const chosen = types.value;
+    types.replaceChildren(el("option", { value: "", text: "из шаблона" }));
+    for (const it of state.instanceTypes || []) {
+      types.append(el("option", {
+        value: it.name,
+        text: it.name + " · " + it.vcpus + " vCPU / " + it.memory_mib + " МиБ",
+      }));
+    }
+    if (chosen) types.value = chosen;
+  }
 }
 
 function renderDatastores() {
@@ -262,6 +291,20 @@ function renderDatastores() {
     }));
   }
   if (previous) select.value = previous;
+
+  // The size catalog is optional: an empty option means "take the template's".
+  const types = document.getElementById("instancetype-select");
+  if (types) {
+    const chosen = types.value;
+    types.replaceChildren(el("option", { value: "", text: "из шаблона" }));
+    for (const it of state.instanceTypes || []) {
+      types.append(el("option", {
+        value: it.name,
+        text: it.name + " · " + it.vcpus + " vCPU / " + it.memory_mib + " МиБ",
+      }));
+    }
+    if (chosen) types.value = chosen;
+  }
 }
 
 function renderTasks(tasks) {
@@ -1144,13 +1187,24 @@ async function loadPCI() {
 
 async function loadAll() {
   try {
-    await Promise.all([loadHost(), loadVMs(), loadTemplates(), loadNetworks(), loadDatastores(), loadTasks()]);
+    await Promise.all([loadHost(), loadVMs(), loadTemplates(), loadInstanceTypes(), loadNetworks(), loadDatastores(), loadTasks()]);
     await loadAlerts();
     await loadMaintenance();
     await loadPCI();
     await loadUpdate();
   } catch (e) {
     toast(e.message, true);
+  }
+}
+
+// loadInstanceTypes keeps the size catalog for the create form. It is optional:
+// a failure only means the form falls back to the template's numbers.
+async function loadInstanceTypes() {
+  try {
+    const data = await api("/instancetypes");
+    state.instanceTypes = data.instance_types || [];
+  } catch (e) {
+    state.instanceTypes = [];
   }
 }
 
@@ -1496,6 +1550,18 @@ function runStrategySelect(vm) {
   return select;
 }
 
+// dumpVM asks the server for a memory dump of a running machine. The size is
+// the guest's memory, so the confirmation says so instead of surprising anyone.
+async function dumpVM(vm) {
+  if (!window.confirm("Снять дамп памяти " + vm.name + " (~" + vm.memory_mib + " МиБ)?")) return;
+  try {
+    const data = await api("/vms/" + encodeURIComponent(vm.name) + "/dump", { method: "POST" });
+    toast("дамп: " + data.path);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
 function openEditVM(vm) {
   editing = vm;
   const form = document.getElementById("editvm");
@@ -1509,6 +1575,8 @@ function openEditVM(vm) {
   form.elements["start_order"].value = vm.start_order || 0;
   form.elements["start_delay"].value = vm.start_delay_seconds || 0;
   form.elements["pci"].value = (vm.hostdevices || []).join(", ");
+  form.elements["cpu_quota_percent"].value = vm.cpu_quota_percent || 0;
+  form.elements["mem_hard_limit_mib"].value = vm.mem_hard_limit_mib || 0;
   form.classList.remove("hidden");
   form.scrollIntoView({ behavior: "smooth", block: "center" });
 }
@@ -1556,6 +1624,8 @@ function bindForms() {
       network: f["network"].value,
       datastore: f["datastore"].value,
       description: f["description"].value.trim(),
+      // Empty means "take the template's shape": the server treats it that way.
+      instance_type: f["instance_type"] ? f["instance_type"].value : "",
     };
     try {
       await api("/vms", { method: "POST", body: JSON.stringify(payload) });
@@ -1600,6 +1670,8 @@ function bindForms() {
       // Always stated explicitly: the server reads an absent key as "keep the
       // devices", and the panel shows the full desired list.
       pci: f["pci"].value.split(",").map((s) => s.trim()).filter(Boolean),
+      cpu_quota_percent: Number(f["cpu_quota_percent"].value) || 0,
+      mem_hard_limit_mib: Number(f["mem_hard_limit_mib"].value) || 0,
     };
     try {
       await api("/vms/" + encodeURIComponent(vm.name), { method: "PUT", body: JSON.stringify(payload) });

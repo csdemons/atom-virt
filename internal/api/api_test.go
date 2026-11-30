@@ -2574,6 +2574,117 @@ func TestInstanceTypes(t *testing.T) {
 	}
 }
 
+// TestCreateWithoutTemplate covers installing from scratch: a blank disk plus an
+// ISO, no template involved.
+func TestCreateWithoutTemplate(t *testing.T) {
+	h := newHarness(t, "")
+	code, vm := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "blank-01", "disk_gib": 8, "vcpus": 4, "memory_mib": 4096,
+		"iso": "/srv/iso/debian-12.iso",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("blank create: want 201, got %d (%v)", code, vm)
+	}
+	if vm["vcpus"] != float64(4) || vm["memory_mib"] != float64(4096) {
+		t.Fatalf("requested sizes lost: %v", vm)
+	}
+	disks, _ := vm["disks"].([]interface{})
+	if len(disks) != 1 {
+		t.Fatalf("expected one disk: %v", vm["disks"])
+	}
+	disk := disks[0].(map[string]interface{})
+	if path, _ := disk["path"].(string); !strings.HasSuffix(path, "blank-01.qcow2") {
+		t.Fatalf("unexpected disk path: %v", path)
+	}
+
+	// Defaults apply when the request says nothing.
+	_, vm = h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{"name": "blank-02"})
+	if vm["vcpus"] != float64(2) || vm["memory_mib"] != float64(2048) {
+		t.Fatalf("blank defaults are wrong: %v", vm)
+	}
+
+	// A template that does not exist is still an error, not a blank machine.
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "typo-01", "template": "no-such-template",
+	}); code != http.StatusNotFound {
+		t.Fatalf("missing template: want 404, got %d", code)
+	}
+}
+
+// TestEditPrimaryNIC is the VLAN move an operator actually does: change the
+// primary card's network, keep its MAC, leave the second card alone.
+func TestEditPrimaryNIC(t *testing.T) {
+	h := newHarness(t, "")
+	for i, name := range []string{"vlan-a", "vlan-b", "vlan-c"} {
+		code, body := h.do(t, http.MethodPost, "/api/v1/networks", map[string]interface{}{
+			"name": name, "type": "nat", "subnet": fmt.Sprintf("10.90.%d.0/24", i+1),
+		})
+		if code != http.StatusCreated {
+			t.Fatalf("network %s: want 201, got %d (%v)", name, code, body)
+		}
+	}
+
+	code, vm := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "nic-01", "template": "debian-12", "network": "vlan-a",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create: want 201, got %d (%v)", code, vm)
+	}
+	nics, _ := vm["interfaces"].([]interface{})
+	if len(nics) != 1 {
+		t.Fatalf("expected one NIC: %v", vm["interfaces"])
+	}
+	mac := nics[0].(map[string]interface{})["mac"]
+
+	// Move the primary card to vlan-b and add a second one on vlan-c.
+	code, vm = h.do(t, http.MethodPut, "/api/v1/vms/nic-01", map[string]interface{}{
+		"nics": []map[string]interface{}{
+			{"network": "vlan-b"},
+			{"network": "vlan-c"},
+		},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("update NICs: want 200, got %d (%v)", code, vm)
+	}
+	nics, _ = vm["interfaces"].([]interface{})
+	if len(nics) != 2 {
+		t.Fatalf("expected two NICs: %v", vm["interfaces"])
+	}
+	primary := nics[0].(map[string]interface{})
+	if primary["network"] != "vlan-b" {
+		t.Fatalf("the primary card did not move: %v", primary)
+	}
+	if primary["mac"] != mac {
+		t.Fatalf("the MAC changed on a VLAN move: %v vs %v", primary["mac"], mac)
+	}
+	if second := nics[1].(map[string]interface{}); second["network"] != "vlan-c" {
+		t.Fatalf("the second card is wrong: %v", second)
+	}
+
+	// An unknown network is refused instead of silently detaching the card.
+	if code, _ := h.do(t, http.MethodPut, "/api/v1/vms/nic-01", map[string]interface{}{
+		"nics": []map[string]interface{}{{"network": "no-such-net"}},
+	}); code != http.StatusBadRequest {
+		t.Fatalf("unknown network: want 400, got %d", code)
+	}
+
+	// A bridge instead of a libvirt network is allowed, and keeps the MAC too.
+	code, vm = h.do(t, http.MethodPut, "/api/v1/vms/nic-01", map[string]interface{}{
+		"nics": []map[string]interface{}{{"bridge": "br-vlan"}},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("bridge NIC: want 200, got %d", code)
+	}
+	nics, _ = vm["interfaces"].([]interface{})
+	if len(nics) != 1 {
+		t.Fatalf("expected one NIC: %v", vm["interfaces"])
+	}
+	primary = nics[0].(map[string]interface{})
+	if primary["bridge"] != "br-vlan" || primary["mac"] != mac {
+		t.Fatalf("bridge move lost data: %v", primary)
+	}
+}
+
 func TestTemplateISO(t *testing.T) {
 	h := newHarness(t, "")
 

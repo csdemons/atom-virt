@@ -173,7 +173,7 @@ function renderTemplates() {
 
   const select = document.getElementById("template-select");
   const previous = select.value;
-  select.replaceChildren();
+  select.replaceChildren(el("option", { value: "", text: "— без шаблона: чистый диск —" }));
   for (const t of state.templates) {
     select.append(el("option", { value: t.name, text: t.name }));
   }
@@ -1079,6 +1079,28 @@ async function loadTemplates() {
   renderTemplates();
 }
 
+// loadHostBridges fills the create form with the bridges the panel itself made:
+// that is where a VLAN lives, and libvirt can attach a guest to it directly.
+async function loadHostBridges() {
+  const select = document.getElementById("bridge-select");
+  if (!select) return;
+  try {
+    const data = await api("/host/interfaces");
+    const managed = data.managed || [];
+    const previous = select.value;
+    select.replaceChildren(el("option", { value: "", text: "— через сеть libvirt —" }));
+    state.hostBridges = [];
+    for (const cfg of managed) {
+      if (cfg.kind !== "bridge") continue;
+      state.hostBridges.push(cfg.name);
+      select.append(el("option", { value: cfg.name, text: "мост " + cfg.name }));
+    }
+    if (previous) select.value = previous;
+  } catch (e) {
+    /* a viewer may not read host interfaces; the select stays empty */
+  }
+}
+
 async function loadNetworks() {
   const data = await api("/networks");
   state.networks = data.networks || [];
@@ -1187,7 +1209,7 @@ async function loadPCI() {
 
 async function loadAll() {
   try {
-    await Promise.all([loadHost(), loadVMs(), loadTemplates(), loadInstanceTypes(), loadNetworks(), loadDatastores(), loadTasks()]);
+    await Promise.all([loadHost(), loadVMs(), loadTemplates(), loadInstanceTypes(), loadNetworks(), loadHostBridges(), loadDatastores(), loadTasks()]);
     await loadAlerts();
     await loadMaintenance();
     await loadPCI();
@@ -1562,6 +1584,83 @@ async function dumpVM(vm) {
   }
 }
 
+// renderNICEditor shows every network card of the machine with its own network
+// and bridge pickers. The first row is the primary card; its MAC is displayed but
+// never edited, because a VLAN move must not look like a new machine to the guest.
+function renderNICEditor(vm) {
+  const box = document.getElementById("nic-editor");
+  if (!box) return;
+  box.replaceChildren();
+  const nics = vm.interfaces || [];
+  nics.forEach((nic, index) => {
+    box.append(nicRow(nic, index));
+  });
+  const add = el("button", {
+    type: "button",
+    class: "small ghost",
+    text: "Добавить карту",
+    onclick: () => box.insertBefore(nicRow({}, nics.length), add),
+  });
+  box.append(add);
+}
+
+// nicRow builds one editable network card.
+function nicRow(nic, index) {
+  const row = el("div", { class: "row nic-row" });
+  row.dataset.mac = nic.mac || "";
+  row.append(el("span", {
+    class: "mono small",
+    text: (index === 0 ? "основная · " : "") + (nic.mac || "новая"),
+  }));
+
+  const networks = el("select", { class: "small" });
+  networks.append(el("option", { value: "", text: "— сеть —" }));
+  for (const n of state.networks || []) {
+    networks.append(el("option", { value: n.name, text: n.name }));
+  }
+  const bridges = el("select", { class: "small" });
+  bridges.append(el("option", { value: "", text: "— мост —" }));
+  for (const b of state.hostBridges || []) {
+    bridges.append(el("option", { value: b, text: b }));
+  }
+  if (nic.network) networks.value = nic.network;
+  if (nic.bridge) bridges.value = nic.bridge;
+
+  // Picking one clears the other: a card attaches either to a libvirt network or
+  // to a host bridge, never both.
+  networks.onchange = () => {
+    if (networks.value) bridges.value = "";
+  };
+  bridges.onchange = () => {
+    if (bridges.value) networks.value = "";
+  };
+
+  row.append(networks, bridges);
+  row.append(el("button", {
+    type: "button",
+    class: "small ghost",
+    text: "Убрать",
+    onclick: () => row.remove(),
+  }));
+  return row;
+}
+
+// collectNICs reads the editor back into the API shape.
+function collectNICs() {
+  const box = document.getElementById("nic-editor");
+  if (!box) return null;
+  const rows = Array.from(box.querySelectorAll(".nic-row"));
+  const nics = [];
+  for (const row of rows) {
+    const [networks, bridges] = row.querySelectorAll("select");
+    // A row left empty is a mistake, not an instruction: dropping it keeps the
+    // "detach everything" meaning for an actually empty editor.
+    if (!networks.value && !bridges.value) continue;
+    nics.push({ network: networks.value, bridge: bridges.value, mac: row.dataset.mac || "" });
+  }
+  return nics;
+}
+
 function openEditVM(vm) {
   editing = vm;
   const form = document.getElementById("editvm");
@@ -1575,6 +1674,7 @@ function openEditVM(vm) {
   form.elements["start_order"].value = vm.start_order || 0;
   form.elements["start_delay"].value = vm.start_delay_seconds || 0;
   form.elements["pci"].value = (vm.hostdevices || []).join(", ");
+  renderNICEditor(vm);
   form.elements["cpu_quota_percent"].value = vm.cpu_quota_percent || 0;
   form.elements["mem_hard_limit_mib"].value = vm.mem_hard_limit_mib || 0;
   form.classList.remove("hidden");
@@ -1621,7 +1721,9 @@ function bindForms() {
       memory_mib: Number(f["memory_mib"].value) || 0,
       vcpus: Number(f["vcpus"].value) || 0,
       disk_gib: Number(f["disk_gib"].value) || 0,
-      network: f["network"].value,
+      network: f["bridge"] && f["bridge"].value ? "" : f["network"].value,
+      bridge: f["bridge"] ? f["bridge"].value : "",
+      iso: f["iso"] ? f["iso"].value.trim() : "",
       datastore: f["datastore"].value,
       description: f["description"].value.trim(),
       // Empty means "take the template's shape": the server treats it that way.
@@ -1673,6 +1775,10 @@ function bindForms() {
       cpu_quota_percent: Number(f["cpu_quota_percent"].value) || 0,
       mem_hard_limit_mib: Number(f["mem_hard_limit_mib"].value) || 0,
     };
+    // The NIC editor is the source of truth for the network cards: an empty list
+    // really means "detach everything", so it is sent explicitly.
+    const nics = collectNICs();
+    if (nics) payload.nics = nics;
     try {
       await api("/vms/" + encodeURIComponent(vm.name), { method: "PUT", body: JSON.stringify(payload) });
       // Boot policy is a separate call: it is not hardware, and it does not

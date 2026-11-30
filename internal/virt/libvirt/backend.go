@@ -1323,8 +1323,15 @@ func (b *Backend) describe(d *lv.Domain) (virt.Domain, error) {
 }
 
 func (b *Backend) createDisk(spec virt.Spec) error {
-	if _, err := os.Stat(spec.BaseImage); err != nil {
-		return fmt.Errorf("%w: base image %s: %v", virt.ErrInvalid, spec.BaseImage, err)
+	// An empty BaseImage means a blank disk: the panel can create a machine
+	// without a template, which is how a guest is installed from an ISO.
+	if spec.BaseImage == "" && spec.DiskSizeGiB <= 0 {
+		return fmt.Errorf("%w: нужен либо шаблон, либо размер диска", virt.ErrInvalid)
+	}
+	if spec.BaseImage != "" {
+		if _, err := os.Stat(spec.BaseImage); err != nil {
+			return fmt.Errorf("%w: base image %s: %v", virt.ErrInvalid, spec.BaseImage, err)
+		}
 	}
 	if spec.ISO != "" {
 		if _, err := os.Stat(spec.ISO); err != nil {
@@ -1337,7 +1344,11 @@ func (b *Backend) createDisk(spec virt.Spec) error {
 	if _, err := os.Stat(spec.DiskPath); err == nil {
 		return fmt.Errorf("%w: disk %s already exists", virt.ErrInvalid, spec.DiskPath)
 	}
-	args := []string{"create", "-f", spec.DiskFormat, "-b", spec.BaseImage, "-F", spec.BackingFormat(), spec.DiskPath}
+	args := []string{"create", "-f", spec.DiskFormat}
+	if spec.BaseImage != "" {
+		args = append(args, "-b", spec.BaseImage, "-F", spec.BackingFormat())
+	}
+	args = append(args, spec.DiskPath)
 	if spec.DiskSizeGiB > 0 {
 		args = append(args, fmt.Sprintf("%dG", spec.DiskSizeGiB))
 	}

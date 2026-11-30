@@ -337,8 +337,11 @@ func (s *Server) handleGetVM(w http.ResponseWriter, r *http.Request, name string
 }
 
 type createVMRequest struct {
-	Name        string `json:"name"`
+	Name string `json:"name"`
+	// Template may be empty: a blank disk is created instead, and the ISO can
+	// carry the installer.
 	Template    string `json:"template"`
+	ISO         string `json:"iso"`
 	Description string `json:"description"`
 	Owner       string `json:"owner"`
 	MemoryMiB   int    `json:"memory_mib"`
@@ -354,6 +357,17 @@ type createVMRequest struct {
 	MemHardLimitMiB int `json:"mem_hard_limit_mib"`
 	// InstanceType names a size class from the catalog; explicit numbers win.
 	InstanceType string `json:"instance_type"`
+}
+
+// firstNonEmpty returns the first non-empty string, which is how a request value
+// wins over the template default.
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
@@ -374,10 +388,27 @@ func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, fmt.Errorf("%w: vm %s", virt.ErrAlreadyExists, req.Name))
 		return
 	}
-	tpl, ok := s.st.GetTemplate(req.Template)
-	if !ok {
-		s.failf(w, http.StatusNotFound, "not_found", "template %q does not exist", req.Template)
-		return
+	// A machine can be created without a template: a blank disk plus an ISO is
+	// how an operating system gets installed from scratch. The defaults below
+	// are what the "no template" path starts from.
+	blank := strings.TrimSpace(req.Template) == ""
+	var tpl store.Template
+	if blank {
+		tpl = store.Template{
+			Name:      "",
+			Format:    "qcow2",
+			Firmware:  virt.FirmwareBIOS,
+			MemoryMiB: 2048,
+			VCPUs:     2,
+			DiskGiB:   20,
+		}
+	} else {
+		var ok bool
+		tpl, ok = s.st.GetTemplate(req.Template)
+		if !ok {
+			s.failf(w, http.StatusNotFound, "not_found", "template %q does not exist", req.Template)
+			return
+		}
 	}
 
 	mem := req.MemoryMiB
@@ -452,7 +483,7 @@ func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 		DiskSizeGiB:     diskGiB,
 		Network:         network,
 		Bridge:          req.Bridge,
-		ISO:             tpl.ISO,
+		ISO:             firstNonEmpty(req.ISO, tpl.ISO),
 		Firmware:        firmware,
 		SecureBoot:      tpl.SecureBoot,
 		TPM:             tpl.TPM,

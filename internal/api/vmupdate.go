@@ -28,6 +28,9 @@ type updateVMRequest struct {
 	// Resource caps; zero removes the cap.
 	CPUQuotaPercent int `json:"cpu_quota_percent"`
 	MemHardLimitMiB int `json:"mem_hard_limit_mib"`
+	// NICs replaces every network card, primary included; nil keeps them as they
+	// are and an empty list detaches all of them.
+	NICs *[]extraInterface `json:"nics"`
 }
 
 type extraDisk struct {
@@ -190,6 +193,55 @@ func (s *Server) handleUpdateVM(w http.ResponseWriter, r *http.Request, name str
 				MAC:     nic.MAC,
 				Model:   "virtio",
 			})
+		}
+	}
+
+	// nics replaces the whole interface list, including the primary one. This is
+	// how a machine moves to another VLAN without being recreated, and why the
+	// first device keeps its MAC: the guest sees the same hardware.
+	if req.NICs != nil {
+		nics := *req.NICs
+		for i := range nics {
+			nics[i].Network = strings.TrimSpace(nics[i].Network)
+			nics[i].Bridge = strings.TrimSpace(nics[i].Bridge)
+			if nics[i].Network == "" && nics[i].Bridge == "" {
+				s.failf(w, http.StatusBadRequest, "invalid",
+					"у сетевой карты %d нужен network или bridge", i+1)
+				return
+			}
+			if nics[i].Network != "" {
+				if _, err := s.hv.GetNetwork(r.Context(), nics[i].Network); err != nil {
+					s.failf(w, http.StatusBadRequest, "invalid", "сеть %q не существует", nics[i].Network)
+					return
+				}
+			}
+		}
+		spec.ExtraInterfaces = nil
+		if len(nics) == 0 {
+			spec.Network, spec.Bridge, spec.MAC = "", "", ""
+		} else {
+			primary := nics[0]
+			if primary.MAC == "" && len(d.Interfaces) > 0 {
+				primary.MAC = d.Interfaces[0].MAC
+			}
+			spec.Network = primary.Network
+			spec.Bridge = primary.Bridge
+			spec.MAC = primary.MAC
+			for _, nic := range nics[1:] {
+				spec.ExtraInterfaces = append(spec.ExtraInterfaces, virt.Interface{
+					Network: nic.Network,
+					Bridge:  nic.Bridge,
+					MAC:     nic.MAC,
+					Model:   "virtio",
+				})
+			}
+			// An extra card that did not name a MAC keeps the one it had, so the
+			// guest's configuration does not shift under it.
+			for i := 1; i < len(d.Interfaces) && i-1 < len(spec.ExtraInterfaces); i++ {
+				if spec.ExtraInterfaces[i-1].MAC == "" {
+					spec.ExtraInterfaces[i-1].MAC = d.Interfaces[i].MAC
+				}
+			}
 		}
 	}
 

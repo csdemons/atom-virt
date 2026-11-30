@@ -62,12 +62,14 @@
     <form id="newvm" class="card hidden">
       <div class="grid">
         <label>Имя<input name="name" placeholder="web-01" pattern="[a-z0-9][a-z0-9-]*" required></label>
-        <label>Шаблон<select name="template" id="template-select" required></select></label>
+        <label>Шаблон<select name="template" id="template-select"></select></label>
         <label>Тип инстанса<select name="instance_type" id="instancetype-select"></select></label>
         <label>Память, МиБ<input name="memory_mib" type="number" min="128" step="128" placeholder="из шаблона"></label>
         <label>vCPU<input name="vcpus" type="number" min="1" max="256" placeholder="из шаблона"></label>
-        <label>Диск, ГиБ<input name="disk_gib" type="number" min="1" placeholder="из шаблона"></label>
+        <label>Диск, ГиБ<input name="disk_gib" type="number" min="1" placeholder="из шаблона или 20"></label>
         <label>Сеть<select name="network" id="network-select"></select></label>
+        <label>Мост хоста (VLAN)<select name="bridge" id="bridge-select"></select></label>
+        <label>ISO для установки<input name="iso" placeholder="необязательно: /srv/iso/debian-12.iso"></label>
         <label>Датастор<select name="datastore" id="datastore-select"></select></label>
         <label>Описание<input name="description" placeholder="необязательно"></label>
       </div>
@@ -92,6 +94,11 @@
         <label>Порядок запуска<input name="start_order" type="number" min="0" placeholder="0 — первым"></label>
         <label>Задержка после запуска, с<input name="start_delay" type="number" min="0" placeholder="0"></label>
       </div>
+      <div class="note">
+        Сетевые карты можно перенести в другую сеть или VLAN: MAC сохраняется, номер карты не
+        меняется. Первая карта в списке — основная.
+      </div>
+      <div id="nic-editor"></div>
       <div class="note">
         Конфигурацию меняют только у выключенной машины. Уже добавленные диски и карты
         сохраняются; присланный пустой список отсоединил бы их.

@@ -28,6 +28,8 @@ var (
 	ErrInvalid  = errors.New("invalid network configuration")
 	ErrBusy     = errors.New("another network change is waiting for confirmation")
 	ErrNotFound = errors.New("no such pending change")
+	// ErrProtected means the change would cut the host's own connectivity.
+	ErrProtected = errors.New("the change touches the management network")
 )
 
 // Kind is the type of object being created or changed.
@@ -42,15 +44,19 @@ const (
 
 // Request is one declarative change.
 type Request struct {
-	Kind      Kind     `json:"kind"`
-	Name      string   `json:"name,omitempty"`      // link to create (vlan, bridge, bond)
-	Parent    string   `json:"parent,omitempty"`    // parent of a vlan
-	VLANID    int      `json:"vlan_id,omitempty"`   //
-	Ports     []string `json:"ports,omitempty"`     // slaves of a bridge or bond
-	Mode      string   `json:"mode,omitempty"`      // bond mode
-	Interface string   `json:"interface,omitempty"` // interface to address
-	Address   string   `json:"address,omitempty"`   // CIDR
-	Gateway   string   `json:"gateway,omitempty"`
+	Kind   Kind     `json:"kind"`
+	Name   string   `json:"name,omitempty"`    // link to create (vlan, bridge, bond)
+	Parent string   `json:"parent,omitempty"`  // parent of a vlan
+	VLANID int      `json:"vlan_id,omitempty"` //
+	Ports  []string `json:"ports,omitempty"`   // slaves of a bridge or bond
+	Mode   string   `json:"mode,omitempty"`    // bond mode
+	// MoveManagement allows a bond to take ports that carry the management
+	// address. Off by default: the panel must not cut the branch it sits on
+	// unless someone said so in as many words.
+	MoveManagement bool   `json:"move_management,omitempty"`
+	Interface      string `json:"interface,omitempty"` // interface to address
+	Address        string `json:"address,omitempty"`   // CIDR
+	Gateway        string `json:"gateway,omitempty"`
 
 	// previousAddresses is filled while planning and carried through the
 	// transaction so a rollback can put the old addressing back.
@@ -103,6 +109,9 @@ type Transaction struct {
 	// Captured before the change so a rollback can put the gateway back.
 	OldGateway    string `json:"old_gateway,omitempty"`
 	OldGatewayDev string `json:"old_gateway_dev,omitempty"`
+	// Moved records the addresses that travelled to the new link, so an undo can
+	// put them back where they were.
+	Moved []movedAddress `json:"moved,omitempty"`
 }
 
 // Runner executes a command on the host.
@@ -216,6 +225,16 @@ func (m *Manager) Apply(ctx context.Context, req Request) (Transaction, error) {
 		return Transaction{}, err
 	}
 
+	// A bond that takes the port carrying the management address cuts the branch
+	// the panel is sitting on. Refuse unless the operator explicitly asked to
+	// move management as part of this change.
+	if plan.Request.Kind == KindBond && !plan.Request.MoveManagement {
+		if hit := m.protectedPorts(ctx, plan.Request.Ports); len(hit) > 0 {
+			return Transaction{}, fmt.Errorf("%w: порты %s несут адрес управления; перенос управления одной "+
+				"операцией включается отдельно (move_management)", ErrProtected, strings.Join(hit, ", "))
+		}
+	}
+
 	tx := Transaction{
 		ID:      fmt.Sprintf("tx-%d", time.Now().UnixNano()),
 		Request: plan.Request,
@@ -236,16 +255,42 @@ func (m *Manager) Apply(ctx context.Context, req Request) (Transaction, error) {
 	for _, cmd := range plan.Commands {
 		if out, err := m.run.Run(ctx, "ip", cmd.Args...); err != nil {
 			tx.Error = fmt.Sprintf("%s: %v: %s", cmd.String(), err, strings.TrimSpace(string(out)))
-			m.undoAll(ctx, tx, ifaces)
+			if errs := m.undoAll(ctx, tx, ifaces); len(errs) > 0 {
+				tx.Error = joinErrors(errs)
+				m.journal(tx, errs)
+			}
 			m.clearPending()
 			return Transaction{}, errors.New(tx.Error)
 		}
 		tx.Applied = append(tx.Applied, cmd.String())
 	}
 
+	// Moving management is part of the same transaction: capture the addresses
+	// before the ports are enslaved, then put them on the new link. Doing it in a
+	// second step would leave a moment with no address at all.
+	if plan.Request.MoveManagement && (plan.Request.Kind == KindBond || plan.Request.Kind == KindBridge) {
+		if hit := m.protectedPorts(ctx, plan.Request.Ports); len(hit) > 0 {
+			moved, moveErr := m.moveAddresses(ctx, hit, plan.Request.Name)
+			tx.Moved = moved
+			if moveErr != nil {
+				tx.Error = "перенос управления: " + moveErr.Error()
+				if errs := m.undoAll(ctx, tx, ifaces); len(errs) > 0 {
+					tx.Error += "; откат: " + joinErrors(errs)
+					m.journal(tx, errs)
+				}
+				m.clearPending()
+				return Transaction{}, errors.New(tx.Error)
+			}
+			tx.Applied = append(tx.Applied, fmt.Sprintf("move management to %s", plan.Request.Name))
+		}
+	}
+
 	// Keep the record in step with what actually ran.
 	if err := m.persistPending(tx); err != nil {
-		m.undoAll(ctx, tx, ifaces)
+		if errs := m.undoAll(ctx, tx, ifaces); len(errs) > 0 {
+			tx.Error = joinErrors(errs)
+			m.journal(tx, errs)
+		}
 		m.clearPending()
 		return Transaction{}, fmt.Errorf("record pending change: %w", err)
 	}
@@ -318,7 +363,10 @@ func (m *Manager) Rollback(ctx context.Context, id string) (Transaction, error) 
 	if err != nil {
 		ifaces = nil
 	}
-	m.undoAll(ctx, tx, ifaces)
+	if errs := m.undoAll(ctx, tx, ifaces); len(errs) > 0 {
+		tx.Error = joinErrors(errs)
+		m.journal(tx, errs)
+	}
 
 	m.mu.Lock()
 	if m.pending != nil && m.pending.ID == id {
@@ -381,7 +429,10 @@ func (m *Manager) RecoverPending(ctx context.Context, force bool) (Transaction, 
 	if ifErr != nil {
 		ifaces = nil
 	}
-	m.undoAll(ctx, tx, ifaces)
+	if errs := m.undoAll(ctx, tx, ifaces); len(errs) > 0 {
+		tx.Error = joinErrors(errs)
+		m.journal(tx, errs)
+	}
 	m.clearPending()
 	tx.State = StateRolledBack
 	return tx, true, nil
@@ -407,23 +458,131 @@ func (m *Manager) scheduleExpiry(id string) {
 // snapshot. It is best-effort on purpose: if an undo command fails there is
 // nothing useful to return, and pretending otherwise would hide that the host
 // still needs a human.
-func (m *Manager) undoAll(ctx context.Context, tx Transaction, before []Interface) {
+// undoAll puts the host back and reports what went wrong.
+//
+// Every command is attempted even after a failure: stopping at the first error
+// leaves a half-reverted network, which is worse than trying the rest. A link
+// that survived the undo is checked and reported, and the whole attempt is
+// journalled, because the panel may be unreachable by then.
+func (m *Manager) undoAll(ctx context.Context, tx Transaction, before []Interface) []error {
 	req := tx.Request
+	var errs []error
+	run := func(args ...string) {
+		out, err := m.run.Run(ctx, "ip", args...)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("ip %s: %v: %s",
+				strings.Join(args, " "), err, strings.TrimSpace(string(out))))
+		}
+	}
 
 	if req.Kind == KindAddress {
-		m.restoreAddress(ctx, req)
+		if req.Address != "" {
+			run("addr", "del", req.Address, "dev", req.Interface)
+		}
+		for _, cidr := range req.PreviousAddresses {
+			run("addr", "add", cidr, "dev", req.Interface)
+		}
 		if req.Gateway != "" {
-			m.run.Run(ctx, "ip", "route", "del", "default")
+			run("route", "del", "default")
 			if tx.OldGateway != "" {
-				m.run.Run(ctx, "ip", "route", "replace", "default", "via", tx.OldGateway, "dev", tx.OldGatewayDev)
+				run("route", "replace", "default", "via", tx.OldGateway, "dev", tx.OldGatewayDev)
 			}
 		}
+	}
+
+	// Addresses that moved to the new link return to their ports, and the default
+	// route points back at the old device.
+	for _, mv := range tx.Moved {
+		run("addr", "del", mv.CIDR, "dev", req.Name)
+		run("addr", "add", mv.CIDR, "dev", mv.From)
+	}
+	if len(tx.Moved) > 0 && tx.OldGateway != "" {
+		run("route", "replace", "default", "via", tx.OldGateway, "dev", tx.OldGatewayDev)
 	}
 
 	// Created links go last: deleting a bridge or bond releases its ports, which
 	// is exactly what we want on rollback.
 	if req.Name != "" {
-		m.run.Run(ctx, "ip", "link", "del", req.Name)
+		run("link", "del", req.Name)
+		if m.linkExists(ctx, req.Name) {
+			errs = append(errs, fmt.Errorf("интерфейс %s остался после отката", req.Name))
+		}
+	}
+	return errs
+}
+
+// linkExists asks the kernel whether a link is still there. Empty output with no
+// error is treated as "gone": `ip link show dev X` either prints a line or fails.
+func (m *Manager) linkExists(ctx context.Context, name string) bool {
+	out, err := m.run.Run(ctx, "ip", "link", "show", "dev", name)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(out)) != ""
+}
+
+// joinErrors renders rollback failures into one message for the transaction.
+func joinErrors(errs []error) string {
+	parts := make([]string, 0, len(errs))
+	for _, e := range errs {
+		parts = append(parts, e.Error())
+	}
+	return strings.Join(parts, "; ")
+}
+
+// movedAddress is one IPv4 address that travelled from an old link to the new
+// one, so the undo knows where to put it back.
+type movedAddress struct {
+	CIDR string `json:"cidr"`
+	From string `json:"from"`
+}
+
+// moveAddresses transfers the addresses of the protected ports onto the new link
+// and re-points the default route. It returns what moved, for the rollback.
+func (m *Manager) moveAddresses(ctx context.Context, ports []string, target string) ([]movedAddress, error) {
+	ifaces, err := m.Interfaces(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byName := make(map[string]Interface, len(ifaces))
+	for _, iface := range ifaces {
+		byName[iface.Name] = iface
+	}
+
+	var moved []movedAddress
+	for _, port := range ports {
+		for _, cidr := range byName[port].Addresses {
+			if out, runErr := m.run.Run(ctx, "ip", "addr", "add", cidr, "dev", target); runErr != nil {
+				return moved, fmt.Errorf("addr add %s dev %s: %v: %s",
+					cidr, target, runErr, strings.TrimSpace(string(out)))
+			}
+			moved = append(moved, movedAddress{CIDR: cidr, From: port})
+		}
+		// The address is on the new link now; leaving it on the old one would
+		// create a duplicate on a port that is about to be enslaved.
+		for _, cidr := range byName[port].Addresses {
+			m.run.Run(ctx, "ip", "addr", "del", cidr, "dev", port)
+		}
+	}
+	return moved, nil
+}
+
+// journal appends a rollback record. It is written even when the panel is the
+// thing that broke: the operator on the console needs the commands that ran.
+func (m *Manager) journal(tx Transaction, errs []error) {
+	if len(errs) == 0 || m.dir == "" {
+		return
+	}
+	path := filepath.Join(m.dir, "net-journal.log")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintf(f, "%s rollback %s kind=%s name=%s\n", time.Now().UTC().Format(time.RFC3339),
+		tx.ID, tx.Request.Kind, tx.Request.Name)
+	for _, e := range errs {
+		fmt.Fprintf(f, "  %v\n", e)
 	}
 }
 

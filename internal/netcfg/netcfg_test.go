@@ -212,6 +212,124 @@ func TestRollbackHoldsTheTransaction(t *testing.T) {
 	}
 }
 
+// TestBondRefusesManagementPort is the kama scenario in a test: the port that
+// carries the panel's own address must not be silently swallowed by a bond.
+func TestBondRefusesManagementPort(t *testing.T) {
+	ctx := context.Background()
+	m, _ := newTestManager(t, &fakeRunner{}, time.Minute)
+
+	_, err := m.Apply(ctx, Request{Kind: KindBond, Name: "bond0", Ports: []string{"eno1"}})
+	if err == nil {
+		t.Fatal("a bond took the management port without asking")
+	}
+	if !errors.Is(err, ErrProtected) {
+		t.Fatalf("want ErrProtected, got %v", err)
+	}
+
+	// A free port is fine: the check is about management, not about bonds.
+	tx, err := m.Apply(ctx, Request{Kind: KindBond, Name: "bond0", Ports: []string{"eno2"}})
+	if err != nil {
+		t.Fatalf("bond on a free port: %v", err)
+	}
+	if _, err := m.Rollback(ctx, tx.ID); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+}
+
+// TestManagementPortsListsTheAddressHolder checks the information the panel
+// shows: which links the panel considers its own.
+func TestManagementPortsListsTheAddressHolder(t *testing.T) {
+	ctx := context.Background()
+	m, _ := newTestManager(t, &fakeRunner{}, time.Minute)
+
+	ports := m.ManagementPorts(ctx)
+	found := false
+	for _, p := range ports {
+		if p == "eno1" {
+			found = true
+		}
+		if p == "lo" {
+			t.Fatal("loopback is not a management port to protect")
+		}
+	}
+	if !found {
+		t.Fatalf("eno1 carries 10.0.0.10 and the default route: %v", ports)
+	}
+}
+
+// TestRollbackJournalsFailure covers the requirement that a failed undo leaves a
+// trace: the operator may be on the console, with no panel to ask.
+func TestRollbackJournalsFailure(t *testing.T) {
+	ctx := context.Background()
+	run := &fakeRunner{respond: func(name string, args []string) (string, error) {
+		joined := strings.Join(args, " ")
+		// The link refuses to be deleted and is still there afterwards.
+		if strings.HasPrefix(joined, "link del") {
+			return "operation not permitted", errors.New("exit 1")
+		}
+		if strings.HasPrefix(joined, "link show dev") {
+			return "9: br7: <BROADCAST> mtu 1500", nil
+		}
+		return "", nil
+	}}
+	m, conf := newTestManager(t, run, time.Minute)
+
+	tx, err := m.Apply(ctx, Request{Kind: KindBridge, Name: "br7", Ports: []string{"eno2"}})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	rolled, err := m.Rollback(ctx, tx.ID)
+	if err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if rolled.Error == "" {
+		t.Fatal("a failed undo must be reported, not hidden")
+	}
+
+	journal := filepath.Join(filepath.Dir(conf), "net-journal.log")
+	raw, readErr := os.ReadFile(journal)
+	if readErr != nil {
+		t.Fatalf("no journal after a failed rollback: %v", readErr)
+	}
+	if !strings.Contains(string(raw), "br7") || !strings.Contains(string(raw), "operation not permitted") {
+		t.Fatalf("the journal does not explain what failed: %s", raw)
+	}
+}
+
+// TestMoveManagement is the one-operation move: the address leaves the port and
+// lands on the new bond inside the same transaction, and the undo puts it back.
+func TestMoveManagement(t *testing.T) {
+	ctx := context.Background()
+	run := &fakeRunner{}
+	m, _ := newTestManager(t, run, time.Minute)
+
+	tx, err := m.Apply(ctx, Request{
+		Kind: KindBond, Name: "bond0", Ports: []string{"eno1"}, MoveManagement: true,
+	})
+	if err != nil {
+		t.Fatalf("move management: %v", err)
+	}
+	if len(tx.Moved) != 1 || tx.Moved[0].CIDR != "10.0.0.10/24" || tx.Moved[0].From != "eno1" {
+		t.Fatalf("the address was not captured: %+v", tx.Moved)
+	}
+	if !run.called("addr add 10.0.0.10/24 dev bond0") {
+		t.Fatalf("the address did not move to the bond: %v", run.log)
+	}
+	if !run.called("addr del 10.0.0.10/24 dev eno1") {
+		t.Fatalf("the address stayed on the enslaved port: %v", run.log)
+	}
+
+	if _, err := m.Rollback(ctx, tx.ID); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if !run.called("addr del 10.0.0.10/24 dev bond0") {
+		t.Fatalf("the rollback left the address on the bond: %v", run.log)
+	}
+	if !run.called("addr add 10.0.0.10/24 dev eno1") {
+		t.Fatalf("the rollback did not return the address: %v", run.log)
+	}
+}
+
 func TestInterfaces(t *testing.T) {
 	m, _ := newTestManager(t, &fakeRunner{}, time.Minute)
 	ifaces, err := m.Interfaces(context.Background())

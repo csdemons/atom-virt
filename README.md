@@ -849,6 +849,92 @@ curl -X POST .../vms -d '{"name":"web","template":"debian-12","instance_type":"s
 Явные `vcpus`/`memory_mib` в запросе побеждают тип — оператор всегда может отступить от
 каталога, не заводя новый тип. Удалённый тип перестаёт приниматься при создании (400).
 
+## Сеть хоста: управление под защитой
+
+Панель не даёт потерять хост. Перед созданием агрегации она смотрит, какие интерфейсы несут
+адрес управления: устройства с IPv4-адресом, устройство маршрута по умолчанию и **все мастера
+над ними** (мост, VLAN, агрегация). Если порт из этого набора попадает в bond, запрос
+отклоняется:
+
+```
+invalid: порты eno1 несут адрес управления; перенос управления одной операцией
+включается отдельно (move_management)
+```
+
+Явное разрешение — `"move_management": true` в запросе (в панели — галочка «перенести
+управление в новый интерфейс»). Тогда адреса и маршрут по умолчанию переносятся на новый
+интерфейс **в той же транзакции**, а откат возвращает их на исходный порт.
+
+Откат больше не глотает ошибки: каждая команда выполняется до конца, результат проверяется
+(`ip link show`), а неудача пишется в журнал `<data>/net-journal.log` — на случай, когда
+панель уже недоступна и администратор работает с консоли:
+
+```
+2026-11-30T20:11:04Z rollback tx-... kind=bridge name=br7
+  ip link del br7: exit 1: operation not permitted
+  интерфейс br7 остался после отката
+```
+
+Если изменение применилось и не подтверждено, откат выполняет `atom-virt-netguard.timer`,
+который не зависит от панели.
+
+## HTTPS через nginx
+
+Панель слушает `127.0.0.1:8080`; наружу её обычно выставляет nginx. Проверенный на стенде
+конфиг (сертификат самоподписанный на 30 дней, `map` нужен для WebSocket консоли):
+
+```nginx
+map $http_upgrade $atom_virt_connection {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 8443 ssl;
+    server_name kama;
+
+    ssl_certificate     /etc/nginx/atom-virt-tls/kama.crt;
+    ssl_certificate_key /etc/nginx/atom-virt-tls/kama.key;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $atom_virt_connection;
+        proxy_read_timeout 3600s;
+        proxy_buffering off;
+    }
+}
+```
+
+```sh
+apt install -y nginx openssl
+install -d -m 0700 /etc/nginx/atom-virt-tls
+openssl req -x509 -newkey rsa:2048 -noenc -days 30 \
+  -keyout /etc/nginx/atom-virt-tls/kama.key \
+  -out /etc/nginx/atom-virt-tls/kama.crt \
+  -subj "/CN=kama" -addext "subjectAltName=DNS:kama,IP:10.0.0.5"
+chmod 600 /etc/nginx/atom-virt-tls/kama.key
+nginx -t && systemctl reload nginx
+curl -fsS --cacert /etc/nginx/atom-virt-tls/kama.crt "https://10.0.0.5:8443/healthz"
+```
+
+`/healthz` — короткий ответ для мониторинга; он есть и без авторизации, как `/api/v1/health`.
+
+## Пароль администратора
+
+Он печатается **один раз** в журнале при первом запуске и хранится только как хеш:
+
+```sh
+journalctl -u atom-virt --no-pager -o cat | grep -F 'создан администратор' | tail -n 1
+```
+
+Сменить — во вкладке «Пользователи» под своей учётной записью, или сбросить, удалив запись
+пользователя из `state.json` при остановленной службе (при следующем старте создастся новый
+администратор со случайным паролем).
+
 ## AppArmor
 
 Профиль libvirt пускает QEMU только в `/var/lib/libvirt/images`. Датастор в другом месте

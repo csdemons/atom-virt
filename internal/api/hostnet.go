@@ -76,6 +76,9 @@ func (s *Server) handleInterfaces(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"interfaces": ifaces,
 		"managed":    s.net.Objects(),
+		// The links the panel will not hand to a bond without an explicit
+		// override: losing them means losing the box.
+		"management": s.net.ManagementPorts(r.Context()),
 	})
 }
 

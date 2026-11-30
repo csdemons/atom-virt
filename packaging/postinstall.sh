@@ -22,6 +22,19 @@ install -d -m 0750 -o atom-virt -g atom-virt /var/lib/atom-virt/templates
 install -d -m 0750 -o atom-virt -g atom-virt /var/lib/atom-virt/backups
 install -d -m 0755 -o root -g root /etc/atom-virt
 
+# QEMU runs as libvirt-qemu (uid 64055 on Debian/Ubuntu) and has to reach the
+# disks the panel creates. An ACL gives it exactly that: path traversal on the
+# directories and read-write on the images, without widening them for everyone.
+# The default ACL covers disks created later.
+if command -v setfacl >/dev/null 2>&1; then
+    qemu_user=$(getent passwd libvirt-qemu | cut -d: -f3 2>/dev/null || true)
+    if [ -n "${qemu_user:-}" ]; then
+        setfacl -m u:"$qemu_user":--x /var/lib/atom-virt /var/lib/atom-virt/disks 2>/dev/null || true
+        setfacl -d -m u:"$qemu_user":rw- /var/lib/atom-virt/disks 2>/dev/null || true
+        setfacl -m u:"$qemu_user":rw- /var/lib/atom-virt/disks/*.qcow2 2>/dev/null || true
+    fi
+fi
+
 # The service holds CAP_NET_ADMIN for ip(8) but writes no files as root, so the
 # ifupdown fragment it generates has to be writable by it.
 if [ -d /etc/network/interfaces.d ]; then

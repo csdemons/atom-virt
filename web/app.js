@@ -614,6 +614,8 @@ function netRequestPayload() {
     interface: netField("interface"),
     address: netField("address"),
     gateway: netField("gateway"),
+    // Only an explicit tick allows a bond to take the management port.
+    move_management: !!netField("move_management"),
   };
 }
 
@@ -622,14 +624,16 @@ async function loadInterfaces() {
   const empty = document.getElementById("if-empty");
   try {
     const data = await api("/host/interfaces");
+    state.managementPorts = data.management || [];
     const list = data.interfaces || [];
     body.replaceChildren();
     empty.classList.toggle("hidden", list.length > 0);
     empty.textContent = "Интерфейсы не прочитаны.";
 
     for (const i of list) {
+      const isManagement = (state.managementPorts || []).includes(i.name);
       body.append(el("tr", {},
-        el("td", { class: "mono", text: i.name }),
+        el("td", { class: "mono", text: i.name + (isManagement ? " · управление" : "") }),
         el("td", {}, el("span", {
           class: "badge " + (i.state === "UP" ? "running" : "shutoff"),
           text: i.state || "—",

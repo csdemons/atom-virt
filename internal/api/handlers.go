@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"atom-virt/internal/hostinfo"
+	"atom-virt/internal/storage"
 	"atom-virt/internal/store"
 	"atom-virt/internal/virt"
 )
@@ -519,6 +520,11 @@ func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 
 	task := s.startTask(r, "vm.create", req.Name)
 	d, err := s.hv.Create(r.Context(), spec)
+	if err == nil {
+		// The new image must be writable by QEMU even on a filesystem without a
+		// default ACL inherited from the datastore directory.
+		storage.SetQEMUAccessPath(r.Context(), s.backupRun, spec.DiskPath)
+	}
 	if err != nil {
 		s.finishTask(task, err)
 		s.fail(w, err)

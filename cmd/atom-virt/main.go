@@ -196,6 +196,12 @@ func main() {
 		Web:        web.Assets,
 	})
 
+	// Disks created by the panel must be reachable by the QEMU user; the ACL is
+	// applied here so an operator never runs setfacl by hand after a new VM.
+	aclCtx, stopACL := context.WithTimeout(context.Background(), 30*time.Second)
+	handler.EnsureDiskAccess(aclCtx)
+	stopACL()
+
 	// The first start creates an administrator and prints the password once.
 	if name, password, err := handler.EnsureAdmin(); err != nil {
 		log.Fatalf("bootstrap administrator: %v", err)

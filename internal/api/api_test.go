@@ -2790,6 +2790,53 @@ func TestVerifyAttachesEveryDisk(t *testing.T) {
 	}
 }
 
+// TestChangePassword covers the endpoint that removes the "change it through the
+// API by hand" step: a user proves the current password and sets a new one.
+func TestChangePassword(t *testing.T) {
+	h := newHarness(t, "")
+	if code, body := h.do(t, http.MethodPost, "/api/v1/users", map[string]interface{}{
+		"name": "olga", "password": "first-password", "role": "operator",
+	}); code != http.StatusCreated {
+		t.Fatalf("create user: want 201, got %d (%v)", code, body)
+	}
+
+	_, login := h.do(t, http.MethodPost, "/api/v1/auth/login", map[string]interface{}{
+		"username": "olga", "password": "first-password",
+	})
+	token, _ := login["token"].(string)
+	if token == "" {
+		t.Fatalf("no session: %v", login)
+	}
+
+	// The wrong current password changes nothing.
+	if code, _ := h.doAs(t, token, http.MethodPost, "/api/v1/auth/password", map[string]interface{}{
+		"old": "not-it", "new": "second-password",
+	}); code != http.StatusForbidden {
+		t.Fatalf("wrong current password: want 403, got %d", code)
+	}
+
+	if code, body := h.doAs(t, token, http.MethodPost, "/api/v1/auth/password", map[string]interface{}{
+		"old": "first-password", "new": "second-password",
+	}); code != http.StatusOK {
+		t.Fatalf("change: want 200, got %d (%v)", code, body)
+	}
+
+	// The change closes every session, so the old token is dead.
+	if code, _ := h.doAs(t, token, http.MethodGet, "/api/v1/vms", nil); code != http.StatusUnauthorized {
+		t.Fatalf("old session survived the change: want 401, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/auth/login", map[string]interface{}{
+		"username": "olga", "password": "first-password",
+	}); code != http.StatusUnauthorized {
+		t.Fatalf("old password still works: want 401, got %d", code)
+	}
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/auth/login", map[string]interface{}{
+		"username": "olga", "password": "second-password",
+	}); code != http.StatusOK {
+		t.Fatalf("new password rejected: want 200, got %d", code)
+	}
+}
+
 func TestTemplateISO(t *testing.T) {
 	h := newHarness(t, "")
 

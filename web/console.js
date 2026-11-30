@@ -105,6 +105,10 @@ class ConsoleSession {
           this.onStatus("error", "VNC отклонил подключение");
           return;
         }
+        // RFB 3.8: the client answers SecurityResult with ClientInit, a single
+        // byte holding the shared flag. Without it the server never sends
+        // ServerInit and the console stays black - the classic ClientInit bug.
+        this.send(new Uint8Array([1])); // shared: do not disconnect other viewers
         this.state = "init";
       } else if (this.state === "init") {
         if (this.buf.length < 24) return;

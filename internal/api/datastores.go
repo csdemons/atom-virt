@@ -162,6 +162,12 @@ func (s *Server) handleCreateDatastore(w http.ResponseWriter, r *http.Request) {
 		req.Path = storage.DefaultMountPoint(s.cfg.DataDir, req.Name)
 	}
 
+	// A directory datastore becomes a place where QEMU must be able to read and
+	// write, so the ACL is applied as soon as it exists.
+	if req.Kind == storage.KindDir && req.Path != "" {
+		_ = storage.EnsureQEMUAccess(r.Context(), s.backupRun, req.Path)
+	}
+
 	cfg := storage.Config{
 		Name:         req.Name,
 		Kind:         req.Kind,

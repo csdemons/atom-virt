@@ -785,6 +785,37 @@ function applyRole() {
     : "";
 }
 
+// togglePasswordButton shows the "Пароль" control only when the visitor is
+// signed in with an account; a static token has no password to change.
+function togglePasswordButton(visible) {
+  const button = document.getElementById("password-btn");
+  if (!button) return;
+  button.classList.toggle("hidden", !visible);
+}
+
+// changePassword asks for the current password and the new one. The server
+// closes every session afterwards, so the panel goes back to the login screen:
+// that proves the new password was written down and works.
+async function changePassword() {
+  const current = window.prompt("Текущий пароль");
+  if (current === null) return;
+  const next = window.prompt("Новый пароль (не короче 8 символов)");
+  if (next === null) return;
+  try {
+    await api("/auth/password", {
+      method: "POST",
+      body: JSON.stringify({ old: current, new: next }),
+    });
+    toast("пароль изменён, войдите заново");
+    session = "";
+    localStorage.removeItem("atom-virt-session");
+    currentUser = null;
+    showLogin();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
 async function loadMe() {
   try {
     const me = await api("/auth/me");
@@ -793,10 +824,12 @@ async function loadMe() {
       currentUser = null;
       document.getElementById("login-overlay").classList.add("hidden");
       document.getElementById("logout").classList.add("hidden");
+      togglePasswordButton(false);
     } else {
       currentUser = { name: me.name, role: me.role };
       document.getElementById("login-overlay").classList.add("hidden");
       document.getElementById("logout").classList.remove("hidden");
+      togglePasswordButton(true);
     }
   } catch (e) {
     currentUser = null;
@@ -830,7 +863,8 @@ function bindLogin() {
     }
   });
 
-  document.getElementById("logout").onclick = async () => {
+  document.getElementById("password-btn").onclick = changePassword;
+document.getElementById("logout").onclick = async () => {
     try {
       await api("/auth/logout", { method: "POST" });
     } catch (e) {

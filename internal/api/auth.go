@@ -134,6 +134,8 @@ func (s *Server) routeAuth(w http.ResponseWriter, r *http.Request, seg []string)
 			return
 		}
 		s.handleLogout(w, r)
+	case "password":
+		s.handlePasswordChange(w, r)
 	case "ticket":
 		s.handleTicket(w, r)
 	case "me":

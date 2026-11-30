@@ -4,10 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2834,6 +2837,112 @@ func TestChangePassword(t *testing.T) {
 		"username": "olga", "password": "second-password",
 	}); code != http.StatusOK {
 		t.Fatalf("new password rejected: want 200, got %d", code)
+	}
+}
+
+// uploadISO posts a multipart file the way a browser does.
+func (h *harness) uploadISO(t *testing.T, filename string, content []byte, checksum string) (int, map[string]interface{}) {
+	t.Helper()
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("file", filename)
+	if err != nil {
+		t.Fatalf("multipart: %v", err)
+	}
+	if _, err := part.Write(content); err != nil {
+		t.Fatalf("multipart write: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("multipart close: %v", err)
+	}
+
+	req, err := http.NewRequest(http.MethodPost, h.server.URL+"/api/v1/isos", &body)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	if checksum != "" {
+		req.Header.Set("X-Content-SHA256", checksum)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	defer resp.Body.Close()
+	out := map[string]interface{}{}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out
+}
+
+// TestISOLibrary covers upload, listing, checksum verification and removal.
+func TestISOLibrary(t *testing.T) {
+	h := newHarness(t, "")
+	content := []byte("fake iso bytes")
+
+	sum := sha256.Sum256(content)
+	code, body := h.uploadISO(t, "debian-12.iso", content, hex.EncodeToString(sum[:]))
+	if code != http.StatusCreated {
+		t.Fatalf("upload: want 201, got %d (%v)", code, body)
+	}
+	if body["sha256"] != hex.EncodeToString(sum[:]) {
+		t.Fatalf("checksum not reported: %v", body)
+	}
+	path, _ := body["path"].(string)
+	if !strings.HasSuffix(path, filepath.Join("isos", "debian-12.iso")) {
+		t.Fatalf("unexpected path: %v", path)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("the file was not written: %v", err)
+	}
+
+	code, list := h.do(t, http.MethodGet, "/api/v1/isos", nil)
+	if code != http.StatusOK {
+		t.Fatalf("list: want 200, got %d", code)
+	}
+	if isos, _ := list["isos"].([]interface{}); len(isos) != 1 {
+		t.Fatalf("unexpected library: %v", list)
+	}
+
+	// No silent overwrite: a second upload with the same name is refused.
+	if code, _ := h.uploadISO(t, "debian-12.iso", content, ""); code != http.StatusConflict {
+		t.Fatalf("duplicate upload: want 409, got %d", code)
+	}
+
+	// A checksum mismatch must not leave a file behind.
+	if code, _ := h.uploadISO(t, "broken.iso", content, strings.Repeat("0", 64)); code != http.StatusBadRequest {
+		t.Fatalf("bad checksum: want 400, got %d", code)
+	}
+	if _, err := os.Stat(filepath.Join(h.dir, "isos", "broken.iso")); !os.IsNotExist(err) {
+		t.Fatalf("a rejected upload left a file: %v", err)
+	}
+
+	// A library name is resolved when a machine is created.
+	code, vm := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "from-iso", "disk_gib": 4, "iso": "debian-12.iso",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create with library ISO: want 201, got %d (%v)", code, vm)
+	}
+	if vm["iso"] != path {
+		t.Fatalf("the library name was not resolved: %v", vm["iso"])
+	}
+
+	// While the image is attached, deleting it is refused.
+	if code, _ := h.do(t, http.MethodDelete, "/api/v1/isos/debian-12.iso", nil); code != http.StatusConflict {
+		t.Fatalf("delete of an attached ISO: want 409, got %d", code)
+	}
+
+	// Detach it, then the library entry goes away.
+	if code, _ := h.do(t, http.MethodPut, "/api/v1/vms/from-iso", map[string]interface{}{
+		"iso": "",
+	}); code != http.StatusOK {
+		t.Fatalf("detach: %d", code)
+	}
+	if code, _ := h.do(t, http.MethodDelete, "/api/v1/isos/debian-12.iso", nil); code != http.StatusNoContent {
+		t.Fatalf("delete: want 204, got %d", code)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("the file survived deletion: %v", err)
 	}
 }
 

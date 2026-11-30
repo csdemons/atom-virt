@@ -26,6 +26,7 @@
   <button class="tab" data-tab="hostnet">Сеть хоста</button>
   <button class="tab" data-tab="host">Хост</button>
   <button class="tab" data-tab="templates">Шаблоны</button>
+  <button class="tab" data-tab="isos">ISO</button>
   <button class="tab" data-tab="tasks">Журнал</button>
   <button class="tab admin-only" data-tab="users">Пользователи</button>
 </nav>
@@ -70,7 +71,8 @@
         <label>Диск, ГиБ<input name="disk_gib" type="number" min="1" placeholder="из шаблона или 20"></label>
         <label>Сеть<select name="network" id="network-select"></select></label>
         <label>Мост хоста (VLAN)<select name="bridge" id="bridge-select"></select></label>
-        <label>ISO для установки<input name="iso" placeholder="необязательно: /srv/iso/debian-12.iso"></label>
+        <label>ISO из библиотеки<select name="iso" id="iso-select"></select></label>
+        <label>или путь на хосте<input name="iso_path" placeholder="/srv/iso/debian-12.iso"></label>
         <label>Датастор<select name="datastore" id="datastore-select"></select></label>
         <label>Описание<input name="description" placeholder="необязательно"></label>
       </div>
@@ -380,6 +382,27 @@
     <p class="empty hidden" id="pci-empty">Устройств не видно: sysfs недоступен.</p>
   </section>
 
+  <section id="tab-isos" class="hidden">
+    <div class="row">
+      <h2>Библиотека образов</h2>
+      <div class="spacer"></div>
+      <form id="iso-upload" class="row" style="gap: 8px">
+        <input type="file" name="file" accept=".iso,.img" required>
+        <button type="submit">Загрузить</button>
+      </form>
+    </div>
+    <div class="note">
+      Образ кладётся в <code>&lt;data&gt;/isos</code>, контрольная сумма считается при
+      загрузке. В мастере создания ВМ образ выбирается из этого списка — путь на хосте
+      больше не нужен.
+    </div>
+    <table>
+      <thead><tr><th>Имя</th><th>Размер</th><th>sha256</th><th>Загружен</th><th></th></tr></thead>
+      <tbody id="isos-body"></tbody>
+    </table>
+    <p class="empty hidden" id="isos-empty">Библиотека пуста.</p>
+  </section>
+
   <section id="tab-templates" class="hidden">
     <div class="row">
       <h2>Шаблоны</h2>
@@ -390,7 +413,7 @@
       <div class="grid">
         <label>Имя<input name="name" placeholder="debian-12" pattern="[a-z0-9][a-z0-9-]*" required></label>
         <label>Базовый образ (qcow2)<input name="base_image" placeholder="/var/lib/atom-virt/templates/debian-12.qcow2" required></label>
-        <label>ISO для установки<input name="iso" placeholder="необязательно: /srv/iso/debian-12.iso"></label>
+        <label>ISO (имя из библиотеки или путь)<input name="iso" placeholder="debian-12.iso"></label>
         <label>Прошивка<select name="firmware">
           <option value="bios">BIOS</option>
           <option value="efi">UEFI (OVMF)</option>

@@ -160,6 +160,8 @@ type document struct {
 	Version   int        `json:"version"`
 	VMs       []VM       `json:"vms"`
 	Templates []Template `json:"templates"`
+	// ISOs is the media library: uploaded images the panel can attach to a VM.
+	ISOs []ISO `json:"isos,omitempty"`
 	// InstanceTypes are named size classes, kept apart from the image so a
 	// template does not have to be duplicated for every combination.
 	InstanceTypes []InstanceType   `json:"instance_types,omitempty"`
@@ -311,6 +313,68 @@ type InstanceType struct {
 	VCPUs       int    `json:"vcpus"`
 	MemoryMiB   int    `json:"memory_mib"`
 	Description string `json:"description,omitempty"`
+}
+
+// ISO is one uploaded installation image.
+type ISO struct {
+	Name       string    `json:"name"`
+	Path       string    `json:"path"`
+	Size       int64     `json:"size"`
+	SHA256     string    `json:"sha256"`
+	UploadedAt time.Time `json:"uploaded_at"`
+	UploadedBy string    `json:"uploaded_by,omitempty"`
+}
+
+// ListISOs returns the library sorted by name.
+func (s *Store) ListISOs() []ISO {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	out := append([]ISO(nil), s.doc.ISOs...)
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// GetISO returns one image from the library.
+func (s *Store) GetISO(name string) (ISO, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, iso := range s.doc.ISOs {
+		if iso.Name == name {
+			return iso, true
+		}
+	}
+	return ISO{}, false
+}
+
+// PutISO records an uploaded image.
+func (s *Store) PutISO(iso ISO) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for i := range s.doc.ISOs {
+		if s.doc.ISOs[i].Name == iso.Name {
+			s.doc.ISOs[i] = iso
+			return s.saveLocked()
+		}
+	}
+	s.doc.ISOs = append(s.doc.ISOs, iso)
+	return s.saveLocked()
+}
+
+// DeleteISO removes an image from the library.
+func (s *Store) DeleteISO(name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for i := range s.doc.ISOs {
+		if s.doc.ISOs[i].Name == name {
+			s.doc.ISOs = append(s.doc.ISOs[:i], s.doc.ISOs[i+1:]...)
+			return s.saveLocked()
+		}
+	}
+	return ErrNotFound
 }
 
 // ListInstanceTypes returns the catalog sorted by name.

@@ -102,7 +102,7 @@ func capabilityFor(method string, seg []string) auth.Capability {
 	switch seg[0] {
 	case "vms":
 		return auth.CapVMs
-	case "backups", "schedules", "datastores":
+	case "backups", "schedules", "datastores", "isos":
 		return auth.CapStorage
 	case "templates":
 		return auth.CapTemplates

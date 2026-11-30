@@ -14,7 +14,10 @@ import (
 // it is idempotent: an operator should never have to run setfacl by hand after
 // creating a machine.
 func (s *Server) EnsureDiskAccess(ctx context.Context) {
-	dirs := []string{filepath.Join(s.cfg.DataDir, "disks")}
+	dirs := []string{
+		filepath.Join(s.cfg.DataDir, "disks"),
+		filepath.Join(s.cfg.DataDir, "isos"),
+	}
 	for _, ds := range s.st.ListDatastores() {
 		if ds.Kind == storage.KindDir && ds.Path != "" {
 			dirs = append(dirs, ds.Path)

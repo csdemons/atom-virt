@@ -90,7 +90,7 @@ func (s *Server) handleUpdateVM(w http.ResponseWriter, r *http.Request, name str
 		return
 	}
 
-	iso := strings.TrimSpace(req.ISO)
+	iso := s.resolveISO(strings.TrimSpace(req.ISO))
 	if iso != "" {
 		info, statErr := os.Stat(iso)
 		if statErr != nil || info.IsDir() {

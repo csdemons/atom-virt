@@ -14,7 +14,11 @@ function authToken() {
 
 async function api(path, opts) {
   opts = opts || {};
-  const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
+  const headers = Object.assign({}, opts.headers || {});
+  // FormData must carry the browser's own multipart boundary: setting
+  // Content-Type by hand breaks the upload.
+  const isForm = typeof FormData !== "undefined" && opts.body instanceof FormData;
+  if (!isForm) headers["Content-Type"] = "application/json";
   if (authToken()) headers.Authorization = "Bearer " + authToken();
 
   const res = await fetch("/api/v1" + path, Object.assign({}, opts, { headers }));
@@ -64,7 +68,7 @@ function toast(message, isError) {
   toastTimer = setTimeout(() => box.classList.add("hidden"), 4000);
 }
 
-const state = { vms: [], templates: [], networks: [], datastores: [] };
+const state = { vms: [], templates: [], networks: [], datastores: [], isos: [], hostBridges: [] };
 
 // --- render ----------------------------------------------------------------
 
@@ -864,6 +868,32 @@ function bindLogin() {
   });
 
   document.getElementById("password-btn").onclick = changePassword;
+
+  // ISO upload: the file goes straight to the server, which streams it to disk
+  // and computes the checksum; the panel only shows progress by toast.
+  const isoForm = document.getElementById("iso-upload");
+  if (isoForm) {
+    isoForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const file = isoForm.elements["file"].files[0];
+      if (!file) {
+        toast("выберите файл образа", true);
+        return;
+      }
+      const form = new FormData();
+      form.append("file", file);
+      try {
+        toast("загрузка " + file.name + "…");
+        await api("/isos", { method: "POST", body: form });
+        isoForm.reset();
+        toast("образ загружен: " + file.name);
+        await loadISOs();
+      } catch (e) {
+        toast(e.message, true);
+      }
+    });
+  }
+
 document.getElementById("logout").onclick = async () => {
     try {
       await api("/auth/logout", { method: "POST" });
@@ -1117,6 +1147,68 @@ async function loadTemplates() {
   renderTemplates();
 }
 
+// loadISOs reads the media library, which the create form and the ISO tab share.
+async function loadISOs() {
+  try {
+    const data = await api("/isos");
+    state.isos = data.isos || [];
+  } catch (e) {
+    state.isos = [];
+  }
+  renderISOs();
+  fillISOSelect();
+}
+
+// fillISOSelect offers the library in the create form.
+function fillISOSelect() {
+  const select = document.getElementById("iso-select");
+  if (!select) return;
+  const previous = select.value;
+  select.replaceChildren(el("option", { value: "", text: "— без ISO —" }));
+  for (const iso of state.isos || []) {
+    select.append(el("option", {
+      value: iso.name,
+      text: iso.name + " · " + Math.round(iso.size / 1024 / 1024) + " МиБ",
+    }));
+  }
+  if (previous) select.value = previous;
+}
+
+// renderISOs draws the library table.
+function renderISOs() {
+  const body = document.getElementById("isos-body");
+  if (!body) return;
+  const list = state.isos || [];
+  const empty = document.getElementById("isos-empty");
+  if (empty) empty.classList.toggle("hidden", list.length > 0);
+  body.replaceChildren();
+  for (const iso of list) {
+    body.append(el("tr", {},
+      el("td", { class: "mono", text: iso.name }),
+      el("td", { text: Math.round(iso.size / 1024 / 1024) + " МиБ" }),
+      el("td", { class: "mono small", text: (iso.sha256 || "").slice(0, 12) }),
+      el("td", { text: (iso.uploaded_at || "").slice(0, 19).replace("T", " ") }),
+      el("td", {}, el("button", {
+        class: "small ghost",
+        text: "Удалить",
+        onclick: () => deleteISO(iso.name),
+      }))
+    ));
+  }
+}
+
+// deleteISO removes an image; the server refuses while a machine uses it.
+async function deleteISO(name) {
+  if (!window.confirm("Удалить образ " + name + "?")) return;
+  try {
+    await api("/isos/" + encodeURIComponent(name), { method: "DELETE" });
+    toast("образ удалён: " + name);
+    await loadISOs();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
 // loadHostBridges fills the create form with the bridges the panel itself made:
 // that is where a VLAN lives, and libvirt can attach a guest to it directly.
 async function loadHostBridges() {
@@ -1247,7 +1339,7 @@ async function loadPCI() {
 
 async function loadAll() {
   try {
-    await Promise.all([loadHost(), loadVMs(), loadTemplates(), loadInstanceTypes(), loadNetworks(), loadHostBridges(), loadDatastores(), loadTasks()]);
+    await Promise.all([loadHost(), loadVMs(), loadTemplates(), loadInstanceTypes(), loadNetworks(), loadHostBridges(), loadISOs(), loadDatastores(), loadTasks()]);
     await loadAlerts();
     await loadMaintenance();
     await loadPCI();
@@ -1761,7 +1853,7 @@ function bindForms() {
       disk_gib: Number(f["disk_gib"].value) || 0,
       network: f["bridge"] && f["bridge"].value ? "" : f["network"].value,
       bridge: f["bridge"] ? f["bridge"].value : "",
-      iso: f["iso"] ? f["iso"].value.trim() : "",
+      iso: (f["iso"] ? f["iso"].value : "") || (f["iso_path"] ? f["iso_path"].value.trim() : ""),
       datastore: f["datastore"].value,
       description: f["description"].value.trim(),
       // Empty means "take the template's shape": the server treats it that way.

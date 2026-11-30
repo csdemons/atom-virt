@@ -207,6 +207,8 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleHealth(w, r)
 	case "host":
 		s.routeHost(w, r, seg)
+	case "isos":
+		s.handleISOs(w, r, seg)
 	case "instancetypes":
 		s.handleInstanceTypes(w, r, seg)
 	case "templates":

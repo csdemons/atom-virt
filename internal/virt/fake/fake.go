@@ -31,6 +31,9 @@ type Backend struct {
 	networks map[string]*virt.Network
 	seq      int
 	nextPort int
+	// lastSpec is what the most recent DefineExisting was asked for; tests use it
+	// to see the shape a flow really produced.
+	lastSpec virt.Spec
 }
 
 // New returns an empty backend with the libvirt "default" network, which every
@@ -156,6 +159,14 @@ func (b *Backend) DumpMemory(ctx context.Context, name, path string) error {
 		return err
 	}
 	return os.WriteFile(path, []byte("fake memory dump of "+name), 0o644)
+}
+
+// LastDefined returns the spec of the last DefineExisting call, so tests can
+// check what a flow actually asked the backend to define.
+func (b *Backend) LastDefined() virt.Spec {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.lastSpec
 }
 
 // SetState forces a domain state. It exists for tests: crashing a machine on
@@ -332,6 +343,8 @@ func (b *Backend) DefineExisting(ctx context.Context, spec virt.Spec) (virt.Doma
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
+
+	b.lastSpec = spec
 
 	if _, exists := b.domains[spec.Name]; exists {
 		return virt.Domain{}, fmt.Errorf("%w: %s", virt.ErrAlreadyExists, spec.Name)

@@ -1,9 +1,12 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -17,6 +20,15 @@ import (
 // jobFunc is the work a background job performs. progress is called with a
 // percentage and a short stage; it is safe to call from the worker goroutine.
 type jobFunc func(ctx context.Context, progress func(percent int, stage string)) error
+
+// taskIDKey carries the current task ID inside a job context.
+type taskIDKey struct{}
+
+// taskIDFrom returns the task ID a job is running under, or " outside a job.
+func taskIDFrom(ctx context.Context) string {
+	id, _ := ctx.Value(taskIDKey{}).(string)
+	return id
+}
 
 // jobs owns the cancellation handles of the running background jobs.
 type jobs struct {
@@ -39,6 +51,9 @@ func (s *Server) startJob(kind, target, actor string, fn jobFunc) (store.Task, e
 	}
 	task.Cancellable = true
 	ctx, cancel := context.WithCancel(context.Background())
+	// The task ID travels in the context so a handler can attach warnings to the
+	// job it belongs to without knowing the job machinery.
+	ctx = context.WithValue(ctx, taskIDKey{}, task.ID)
 	s.jobs.mu.Lock()
 	s.jobs.cancels[task.ID] = cancel
 	s.jobs.mu.Unlock()
@@ -81,7 +96,17 @@ func (s *Server) startJob(kind, target, actor string, fn jobFunc) (store.Task, e
 // jobs without duplicating their logic.
 func (s *Server) runAsync(w http.ResponseWriter, r *http.Request, kind, target string, handler http.HandlerFunc) {
 	actor := PrincipalFrom(r.Context()).Name
+	// The body is read now: the server closes r.Body when the handler returns,
+	// so a cloned request that still pointed at it would fail with "invalid Read
+	// on closed Body" inside the job.
+	var body []byte
+	if r.Body != nil {
+		body, _ = io.ReadAll(r.Body)
+		_ = r.Body.Close()
+	}
 	req := r.Clone(context.Background())
+	req.Body = io.NopCloser(bytes.NewReader(body))
+	req.ContentLength = int64(len(body))
 	// The handler checks the same query again; without stripping it the inner
 	// call would start another job, and another, forever.
 	if q := req.URL.Query(); q.Has("async") {
@@ -95,6 +120,18 @@ func (s *Server) runAsync(w http.ResponseWriter, r *http.Request, kind, target s
 		handler(rec, req.WithContext(ctx))
 		if rec.Code >= 400 {
 			return errors.New(errorMessage(rec.Body.Bytes(), rec.Code))
+		}
+		// A warning is not a failure, but a background run that swallows it looks
+		// cleaner than the operation really was.
+		var payload struct {
+			Warnings []string `json:"warnings"`
+		}
+		if jsonErr := json.Unmarshal(rec.Body.Bytes(), &payload); jsonErr == nil {
+			if len(payload.Warnings) > 0 {
+				if warnErr := s.st.AddTaskWarnings(taskIDFrom(ctx), payload.Warnings); warnErr != nil {
+					log.Printf("не удалось сохранить предупреждения задачи: %v", warnErr)
+				}
+			}
 		}
 		progress(100, "готово")
 		return nil

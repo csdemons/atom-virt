@@ -147,6 +147,10 @@ type Task struct {
 	Stage    string `json:"stage,omitempty"`
 	// Cancellable says whether this job can still be stopped.
 	Cancellable bool `json:"cancellable,omitempty"`
+	// Warnings are things that worked but deserve attention: a restore without
+	// NVRAM, a copy that could not read a state file. They must survive into the
+	// task result, otherwise a background run reports a clean success.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // maxTasks bounds the audit trail in the JSON document.
@@ -611,6 +615,22 @@ func (s *Store) StartTask(kind, target, actor string) (*Task, error) {
 	}
 	cp := t
 	return &cp, s.saveLocked()
+}
+
+// AddTaskWarnings records non-fatal problems on a task.
+func (s *Store) AddTaskWarnings(id string, warnings []string) error {
+	if len(warnings) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.doc.Tasks {
+		if s.doc.Tasks[i].ID == id {
+			s.doc.Tasks[i].Warnings = append(s.doc.Tasks[i].Warnings, warnings...)
+			return s.saveLocked()
+		}
+	}
+	return ErrNotFound
 }
 
 // FinishTask closes a task, storing the error message when err is not nil.

@@ -394,12 +394,14 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request, fil
 	}
 	defer os.RemoveAll(tmpDir)
 
+	s.stage(task, 10, "распаковка")
 	payload, err := backup.Extract(r.Context(), filepath.Join(s.backupDir(), file), tmpDir)
 	if err != nil {
 		s.finishTask(task, err)
 		s.fail(w, err)
 		return
 	}
+	s.stage(task, 40, "размещение дисков")
 	meta := payload.Meta
 
 	var published []string
@@ -515,6 +517,7 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request, fil
 		return
 	}
 
+	s.stage(task, 60, "состояние NVRAM и vTPM")
 	// UEFI variables and TPM state go back into the machine's own state
 	// directory, which the service owns: no helper, no root, and the guest keeps
 	// its BitLocker keys. Archives from older versions carry the same files, so
@@ -539,6 +542,7 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request, fil
 		}
 	}
 
+	s.stage(task, 80, "регистрация машины")
 	record := store.VM{
 		Name:        name,
 		Template:    meta.Template,

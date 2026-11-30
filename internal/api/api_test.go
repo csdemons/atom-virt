@@ -2685,6 +2685,111 @@ func TestEditPrimaryNIC(t *testing.T) {
 	}
 }
 
+// TestRestoreWarningsReachTheTask covers the gap the review found: a restore
+// that succeeded with warnings reported a clean success in the background task.
+func TestRestoreWarningsReachTheTask(t *testing.T) {
+	h := newHarness(t, "")
+
+	base := filepath.Join(h.dir, "base.qcow2")
+	if err := os.WriteFile(base, []byte("base"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.do(t, http.MethodPost, "/api/v1/templates", map[string]interface{}{
+		"name": "efi-tpl", "base_image": base, "firmware": "efi", "tpm": true,
+	})
+	h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "warn-vm", "template": "efi-tpl",
+	})
+	nvram := filepath.Join(h.dir, "vmstate", "warn-vm", "nvram.fd")
+	if err := os.MkdirAll(filepath.Dir(nvram), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nvram, []byte("vars"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, archive := h.do(t, http.MethodPost, "/api/v1/vms/warn-vm/backup", nil)
+	if code != http.StatusCreated {
+		t.Fatalf("backup: want 201, got %d", code)
+	}
+	file, _ := archive["file"].(string)
+
+	// Block the NVRAM destination with a directory: the restore still succeeds,
+	// but the NVRAM cannot be written and that must show up as a warning.
+	blocker := filepath.Join(h.dir, "vmstate", "warn-copy", "nvram.fd")
+	if err := os.MkdirAll(blocker, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	code, body := h.do(t, http.MethodPost, "/api/v1/backups/"+file+"/restore?async=1",
+		map[string]interface{}{"name": "warn-copy"})
+	if code != http.StatusAccepted {
+		t.Fatalf("async restore: want 202, got %d (%v)", code, body)
+	}
+	taskRaw, _ := body["task"].(map[string]interface{})
+	taskID, _ := taskRaw["id"].(string)
+	if taskID == "" {
+		t.Fatalf("no task id in %v", body)
+	}
+	if !h.api.WaitJobs(5 * time.Second) {
+		t.Fatal("the restore job did not finish")
+	}
+
+	code, task := h.do(t, http.MethodGet, "/api/v1/tasks/"+taskID, nil)
+	if code != http.StatusOK {
+		t.Fatalf("task: want 200, got %d", code)
+	}
+	warnings, _ := task["warnings"].([]interface{})
+	if len(warnings) == 0 {
+		t.Fatalf("the warning did not reach the task: %v", task)
+	}
+	found := false
+	for _, w := range warnings {
+		if text, _ := w.(string); strings.Contains(text, "NVRAM") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the NVRAM warning is not the one reported: %v", warnings)
+	}
+}
+
+// TestVerifyAttachesEveryDisk pins the fix: a two-disk archive is verified with
+// both disks attached and no network, inside the data directory.
+func TestVerifyAttachesEveryDisk(t *testing.T) {
+	h := newHarness(t, "")
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "two-disk", "template": "debian-12",
+	}); code != http.StatusCreated {
+		t.Fatalf("create: %d", code)
+	}
+	// A second disk exists in the machine before the backup is taken.
+	if code, body := h.do(t, http.MethodPut, "/api/v1/vms/two-disk", map[string]interface{}{
+		"extra_disks": []map[string]interface{}{{"size_gib": 2}},
+	}); code != http.StatusOK {
+		t.Fatalf("add disk: %d (%v)", code, body)
+	}
+	code, archive := h.do(t, http.MethodPost, "/api/v1/vms/two-disk/backup", nil)
+	if code != http.StatusCreated {
+		t.Fatalf("backup: %d", code)
+	}
+	file, _ := archive["file"].(string)
+
+	if code, body := h.do(t, http.MethodPost, "/api/v1/backups/"+file+"/verify", nil); code != http.StatusOK {
+		t.Fatalf("verify: want 200, got %d (%v)", code, body)
+	}
+
+	spec := h.hv.LastDefined()
+	if len(spec.ExtraDisks) != 1 {
+		t.Fatalf("the second disk was not attached during verification: %+v", spec)
+	}
+	if !spec.NoNetwork {
+		t.Fatal("the verification machine must stay off the network")
+	}
+	if !strings.HasPrefix(spec.DiskPath, h.dir) {
+		t.Fatalf("verification works outside the data directory: %s", spec.DiskPath)
+	}
+}
+
 func TestTemplateISO(t *testing.T) {
 	h := newHarness(t, "")
 

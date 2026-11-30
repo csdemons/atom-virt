@@ -24,7 +24,10 @@ const defaultVerifyBootWait = 10 * time.Second
 // the image is structurally sound and the machine gets past the bootloader.
 // That catches the failures that actually happen - truncated archive, corrupt
 // qcow2, broken metadata.
-func (s *Server) verifyArchive(ctx context.Context, file string) (backup.Verification, error) {
+func (s *Server) verifyArchive(ctx context.Context, file string, progress func(int, string)) (backup.Verification, error) {
+	if progress == nil {
+		progress = func(int, string) {}
+	}
 	started := time.Now()
 	result := backup.Verification{At: started.UTC()}
 
@@ -33,7 +36,15 @@ func (s *Server) verifyArchive(ctx context.Context, file string) (backup.Verific
 		return result, fmt.Errorf("%w: архив %s", virt.ErrNotFound, file)
 	}
 
-	tmpDir, err := os.MkdirTemp("", "atom-virt-verify-")
+	// The temporary domain must be readable by the QEMU user. /tmp is exactly
+	// where AppArmor and the qemu:///system account are denied, so the work
+	// happens inside the data directory, in a subdirectory the daemon can reach.
+	base := filepath.Join(s.cfg.DataDir, "verify")
+	if err := os.MkdirAll(base, 0o755); err != nil {
+		return result, fmt.Errorf("каталог проверки: %w", err)
+	}
+	progress(10, "распаковка")
+	tmpDir, err := os.MkdirTemp(base, "job-")
 	if err != nil {
 		return result, fmt.Errorf("temp dir: %w", err)
 	}
@@ -50,6 +61,7 @@ func (s *Server) verifyArchive(ctx context.Context, file string) (backup.Verific
 	// Structural check on every disk: a backup with two disks is only good if
 	// both of them open. Checking the first one and calling it a day was a hole.
 	for i, path := range payload.Disks {
+		progress(30, "проверка образов")
 		if out, err := s.backupRun.Run(ctx, qemuImgPath(), "check", path); err != nil {
 			result.Message = fmt.Sprintf("qemu-img check, диск %d: %s", i, strings.TrimSpace(string(out)))
 			if result.Message == fmt.Sprintf("qemu-img check, диск %d: ", i) {
@@ -71,7 +83,20 @@ func (s *Server) verifyArchive(ctx context.Context, file string) (backup.Verific
 		NoNetwork: true,
 		Firmware:  meta.Firmware,
 	}
+	// Every disk the archive carries is attached, otherwise a two-disk machine
+	// "verifies" while its data disk is never opened by a guest.
+	for i, path := range payload.Disks {
+		if i == 0 {
+			continue
+		}
+		spec.ExtraDisks = append(spec.ExtraDisks, virt.Disk{
+			Target: fmt.Sprintf("vd%c", 'b'+i-1),
+			Path:   path,
+			Format: "qcow2",
+		})
+	}
 
+	progress(50, "определение домена")
 	d, err := s.hv.DefineExisting(ctx, spec)
 	if err != nil {
 		result.Message = "определение домена: " + err.Error()
@@ -85,6 +110,7 @@ func (s *Server) verifyArchive(ctx context.Context, file string) (backup.Verific
 		_ = s.hv.Undefine(ctx, name, true)
 	}()
 
+	progress(60, "загрузка")
 	if err := s.hv.Start(ctx, name); err != nil {
 		result.Message = "запуск: " + err.Error()
 		return result, nil
@@ -109,6 +135,7 @@ func (s *Server) verifyArchive(ctx context.Context, file string) (backup.Verific
 		return result, nil
 	}
 
+	progress(85, "ожидание гостя")
 	// A running domain is not a booted operating system. The guest agent is the
 	// only proof that an OS actually came up, so a copy that starts but never
 	// answers is NOT a verified copy - it is "started, unconfirmed".
@@ -159,7 +186,12 @@ func (s *Server) handleVerifyBackup(w http.ResponseWriter, r *http.Request, file
 	}
 
 	task := s.startTask(r, "backup.verify", file)
-	result, err := s.verifyArchive(r.Context(), file)
+	// The task shows which stage it is in: "распаковка" and "ожидание гостя" are
+	// very different states, and a bare percentage cannot tell them apart.
+	progress := func(percent int, stage string) {
+		_ = s.st.UpdateTask(task.ID, percent, stage)
+	}
+	result, err := s.verifyArchive(r.Context(), file, progress)
 	if err != nil {
 		s.finishTask(task, err)
 		s.fail(w, err)
@@ -191,7 +223,7 @@ func (s *Server) handleVerifyBackup(w http.ResponseWriter, r *http.Request, file
 // verifyIfScheduled runs after a schedule produced archives.
 func (s *Server) verifyArchives(ctx context.Context, files []string) (checked, failed int, lastErr string) {
 	for _, file := range files {
-		result, err := s.verifyArchive(ctx, file)
+		result, err := s.verifyArchive(ctx, file, nil)
 		checked++
 		if err != nil || !result.OK {
 			failed++

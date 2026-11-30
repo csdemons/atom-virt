@@ -356,6 +356,15 @@ func (s *Server) startTaskAs(actor, kind, target string) *store.Task {
 	return t
 }
 
+// stage records a step on a task, so a failure points at the stage instead of
+// the whole operation.
+func (s *Server) stage(t *store.Task, percent int, stage string) {
+	if t == nil {
+		return
+	}
+	_ = s.st.UpdateTask(t.ID, percent, stage)
+}
+
 func (s *Server) finishTask(t *store.Task, err error) {
 	if t == nil || t.ID == "" {
 		return

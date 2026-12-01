@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"atom-virt/internal/store"
 	"atom-virt/internal/virt"
@@ -43,6 +44,18 @@ type extraInterface struct {
 	Network string `json:"network"`
 	Bridge  string `json:"bridge"`
 	MAC     string `json:"mac"`
+}
+
+// nextDataDiskPath returns the first free "<vm>-dataN.qcow2" in the datastore.
+func (s *Server) nextDataDiskPath(vm store.VM, name string) string {
+	dir := s.datastoreDir(vm)
+	for i := 1; i < 100; i++ {
+		path := filepath.Join(dir, fmt.Sprintf("%s-data%d.qcow2", name, i))
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			return path
+		}
+	}
+	return filepath.Join(dir, fmt.Sprintf("%s-data%d.qcow2", name, time.Now().Unix()))
 }
 
 // handleUpdateVM redefines a shut-off machine: CPU, memory, ISO, data disks and
@@ -132,18 +145,16 @@ func (s *Server) handleUpdateVM(w http.ResponseWriter, r *http.Request, name str
 			spec.ExtraDisks = append(spec.ExtraDisks, d.Disks[1:]...)
 		}
 	} else {
-		for i, disk := range *req.ExtraDisks {
+		for _, disk := range *req.ExtraDisks {
 			path := strings.TrimSpace(disk.Path)
 			if path == "" {
 				if disk.SizeGiB < 1 || disk.SizeGiB > 65536 {
 					s.failf(w, http.StatusBadRequest, "invalid", "размер диска от 1 до 65536 ГиБ")
 					return
 				}
-				path = filepath.Join(s.datastoreDir(vm), fmt.Sprintf("%s-data%d.qcow2", name, i+1))
-				if _, statErr := os.Stat(path); statErr == nil {
-					s.failf(w, http.StatusConflict, "invalid_state", "файл %s уже существует", path)
-					return
-				}
+				// The next free name, not the index in this request: a list that
+				// already contains data2 must not try to create data2 again.
+				path = s.nextDataDiskPath(vm, name)
 				if out, runErr := s.backupRun.Run(r.Context(), qemuImgPath(), "create",
 					"-f", "qcow2", path, fmt.Sprintf("%dG", disk.SizeGiB)); runErr != nil {
 					s.fail(w, fmt.Errorf("создать диск %s: %v: %s", path, runErr, strings.TrimSpace(string(out))))

@@ -1841,6 +1841,81 @@ function collectNICs() {
   return nics;
 }
 
+// renderDiskEditor shows the machine's disks. The boot disk is fixed; extra disks
+// can be removed and new ones added with a size, which the server turns into a
+// fresh image in the datastore.
+function renderDiskEditor(vm) {
+  const box = document.getElementById("disk-editor");
+  if (!box) return;
+  box.replaceChildren();
+  const disks = vm.disks || [];
+  disks.forEach((disk, index) => box.append(diskRow(disk, index)));
+  const add = el("button", {
+    type: "button",
+    class: "small ghost",
+    text: "Добавить диск",
+    onclick: () => box.insertBefore(newDiskRow(), add),
+  });
+  box.append(add);
+}
+
+// diskRow is one existing disk; the boot disk has no remove action.
+function diskRow(disk, index) {
+  const row = el("div", { class: "row disk-row" });
+  row.dataset.path = disk.path || "";
+  const label = (index === 0 ? "загрузочный · " : "") + (disk.target || "") +
+    " · " + baseName(disk.path);
+  row.append(el("span", { class: "mono small", text: label }));
+  if (index > 0) {
+    row.append(el("button", {
+      type: "button",
+      class: "small ghost",
+      text: "Убрать",
+      onclick: () => row.remove(),
+    }));
+  }
+  return row;
+}
+
+// newDiskRow is a disk that does not exist yet: only its size is needed.
+function newDiskRow() {
+  const row = el("div", { class: "row disk-row" });
+  row.dataset.path = "";
+  row.append(
+    el("span", { class: "small", text: "новый диск" }),
+    el("input", { type: "number", min: "1", max: "65536", class: "small", placeholder: "ГиБ" }),
+    el("button", {
+      type: "button",
+      class: "small ghost",
+      text: "Убрать",
+      onclick: () => row.remove(),
+    })
+  );
+  return row;
+}
+
+// collectDisks reads the editor back: existing disks keep their path, new ones
+// report a size.
+function collectDisks() {
+  const box = document.getElementById("disk-editor");
+  if (!box) return null;
+  const out = [];
+  for (const row of Array.from(box.querySelectorAll(".disk-row"))) {
+    if (row.dataset.path) {
+      out.push({ path: row.dataset.path });
+      continue;
+    }
+    const input = row.querySelector('input[type="number"]');
+    const size = Number(input ? input.value : 0) || 0;
+    if (size > 0) out.push({ size_gib: size });
+  }
+  return out;
+}
+
+function baseName(path) {
+  return (path || "").split(/[\\/]/).pop();
+}
+
 function openEditVM(vm) {
   editing = vm;
   const form = document.getElementById("editvm");
@@ -1848,12 +1923,11 @@ function openEditVM(vm) {
   form.elements["memory_mib"].value = vm.memory_mib || 1024;
   form.elements["vcpus"].value = vm.vcpus || 1;
   form.elements["iso"].value = vm.iso || "";
-  form.elements["disk_gib"].value = "";
-  form.elements["nic"].value = "";
   form.elements["autostart"].checked = !!vm.autostart;
   form.elements["start_order"].value = vm.start_order || 0;
   form.elements["start_delay"].value = vm.start_delay_seconds || 0;
   form.elements["pci"].value = (vm.hostdevices || []).join(", ");
+  renderDiskEditor(vm);
   renderNICEditor(vm);
   form.elements["cpu_quota_percent"].value = vm.cpu_quota_percent || 0;
   form.elements["mem_hard_limit_mib"].value = vm.mem_hard_limit_mib || 0;
@@ -1934,29 +2008,20 @@ function bindForms() {
     // The lists are sent in full: the server treats a missing key as "keep" and
     // an empty list as "detach everything", so the panel always states exactly
     // what the machine should end up with.
-    const extraDisks = (vm.disks || []).slice(1).map((d) => ({ path: d.path }));
-    const added = Number(f["disk_gib"].value) || 0;
-    if (added > 0) extraDisks.push({ size_gib: added });
-
-    const extraNics = (vm.interfaces || []).slice(1).map((i) =>
-      i.network ? { network: i.network } : { bridge: i.bridge, mac: i.mac });
-    const nic = f["nic"].value.trim();
-    if (nic) extraNics.push({ network: nic });
-
     const payload = {
       memory_mib: Number(f["memory_mib"].value) || 0,
       vcpus: Number(f["vcpus"].value) || 0,
       iso: f["iso"].value.trim(),
-      extra_disks: extraDisks,
-      extra_interfaces: extraNics,
       // Always stated explicitly: the server reads an absent key as "keep the
       // devices", and the panel shows the full desired list.
       pci: f["pci"].value.split(",").map((s) => s.trim()).filter(Boolean),
       cpu_quota_percent: Number(f["cpu_quota_percent"].value) || 0,
       mem_hard_limit_mib: Number(f["mem_hard_limit_mib"].value) || 0,
     };
-    // The NIC editor is the source of truth for the network cards: an empty list
-    // really means "detach everything", so it is sent explicitly.
+    // The editors are the source of truth for disks and network cards: an empty
+    // list really means "remove everything extra", so it is sent explicitly.
+    const disks = collectDisks();
+    if (disks) payload.extra_disks = disks;
     const nics = collectNICs();
     if (nics) payload.nics = nics;
     try {

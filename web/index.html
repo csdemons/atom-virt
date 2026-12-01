@@ -88,8 +88,6 @@
         <label>Память, МиБ<input name="memory_mib" type="number" min="128" step="128" required></label>
         <label>vCPU<input name="vcpus" type="number" min="1" max="128" required></label>
         <label>ISO<input name="iso" placeholder="путь на хосте; пусто — отсоединить"></label>
-        <label>Добавить диск, ГиБ<input name="disk_gib" type="number" min="0" placeholder="0 — не добавлять"></label>
-        <label>Добавить сеть<input name="nic" placeholder="имя сети libvirt"></label>
         <label>PCI для проброса<input name="pci" placeholder="0000:01:00.0 через запятую"></label>
         <label>Квота CPU, % ядра<input name="cpu_quota_percent" type="number" min="0" max="10000" placeholder="0 — без ограничения"></label>
         <label>Жёсткий предел памяти, МиБ<input name="mem_hard_limit_mib" type="number" min="0" placeholder="0 — без ограничения"></label>
@@ -97,6 +95,11 @@
         <label>Порядок запуска<input name="start_order" type="number" min="0" placeholder="0 — первым"></label>
         <label>Задержка после запуска, с<input name="start_delay" type="number" min="0" placeholder="0"></label>
       </div>
+      <div class="note">
+        Диски: загрузочный не удаляется, дополнительные можно добавить и убрать. Новый диск
+        создаётся в датасторе машины.
+      </div>
+      <div id="disk-editor"></div>
       <div class="note">
         Сетевые карты можно перенести в другую сеть или VLAN: MAC сохраняется, номер карты не
         меняется. Первая карта в списке — основная.

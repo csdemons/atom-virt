@@ -3003,6 +3003,62 @@ func TestPortGroupIsOneOperation(t *testing.T) {
 	}
 }
 
+// TestAddDataDiskIsAdditive pins what the editor promises: adding a disk keeps
+// the existing data disks, and the next free name is used.
+func TestAddDataDiskIsAdditive(t *testing.T) {
+	h := newHarness(t, "")
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "data-vm", "template": "debian-12",
+	}); code != http.StatusCreated {
+		t.Fatalf("create: %d", code)
+	}
+
+	code, vm := h.do(t, http.MethodPut, "/api/v1/vms/data-vm", map[string]interface{}{
+		"extra_disks": []map[string]interface{}{{"size_gib": 1}},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("add disk: want 200, got %d (%v)", code, vm)
+	}
+	disks, _ := vm["disks"].([]interface{})
+	if len(disks) != 2 {
+		t.Fatalf("expected two disks: %v", vm["disks"])
+	}
+	first := disks[1].(map[string]interface{})["path"].(string)
+
+	// The editor sends the full list: the existing disk by path plus a new one.
+	code, vm = h.do(t, http.MethodPut, "/api/v1/vms/data-vm", map[string]interface{}{
+		"extra_disks": []map[string]interface{}{
+			{"path": first},
+			{"size_gib": 2},
+		},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("second add: want 200, got %d (%v)", code, vm)
+	}
+	disks, _ = vm["disks"].([]interface{})
+	if len(disks) != 3 {
+		t.Fatalf("expected three disks: %v", vm["disks"])
+	}
+	if disks[1].(map[string]interface{})["path"] != first {
+		t.Fatalf("the existing data disk was replaced: %v", vm["disks"])
+	}
+	second := disks[2].(map[string]interface{})["path"].(string)
+	if second == first {
+		t.Fatalf("the new disk reused the old name: %v", second)
+	}
+
+	// Removing an extra disk is honest: it disappears from the machine.
+	code, vm = h.do(t, http.MethodPut, "/api/v1/vms/data-vm", map[string]interface{}{
+		"extra_disks": []map[string]interface{}{},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("remove disks: want 200, got %d (%v)", code, vm)
+	}
+	if disks, _ := vm["disks"].([]interface{}); len(disks) != 1 {
+		t.Fatalf("extra disks were not removed: %v", vm["disks"])
+	}
+}
+
 func TestTemplateISO(t *testing.T) {
 	h := newHarness(t, "")
 

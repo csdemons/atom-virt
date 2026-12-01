@@ -48,7 +48,8 @@ func (r *ipRunner) Run(ctx context.Context, name string, args ...string) ([]byte
 	if name == "ip" && len(args) >= 2 && args[0] == "-j" && args[1] == "addr" {
 		return []byte(`[
 		 {"ifname":"eno1","operstate":"UP","address":"aa:bb:cc:00:00:01","addr_info":[{"family":"inet","local":"10.0.0.10","prefixlen":24}]},
-		 {"ifname":"eno2","operstate":"UP","address":"aa:bb:cc:00:00:02"}
+		 {"ifname":"eno2","operstate":"UP","address":"aa:bb:cc:00:00:02"},
+		 {"ifname":"eno3","operstate":"UP","address":"aa:bb:cc:00:00:03"}
 		]`), nil
 	}
 	if name == "ip" && len(args) >= 3 && args[0] == "-j" && args[1] == "route" {
@@ -586,8 +587,9 @@ func TestHostNetwork(t *testing.T) {
 		t.Fatalf("interfaces: want 200, got %d (%v)", code, body)
 	}
 	ifaces, _ := body["interfaces"].([]interface{})
-	if len(ifaces) != 2 {
-		t.Fatalf("want 2 interfaces, got %v", body["interfaces"])
+	// The fixture describes eno1 (with an address), eno2 and eno3 (both free).
+	if len(ifaces) != 3 {
+		t.Fatalf("want 3 interfaces, got %v", body["interfaces"])
 	}
 
 	// Planning is read-only and must show the exact commands and a warning.
@@ -2943,6 +2945,61 @@ func TestISOLibrary(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("the file survived deletion: %v", err)
+	}
+}
+
+// TestPortGroupIsOneOperation is the ESXi shape: an uplink plus a VLAN tag
+// becomes one network a VM can attach to, without the operator creating bridges
+// or VLAN interfaces by hand.
+func TestPortGroupIsOneOperation(t *testing.T) {
+	h := newHarness(t, "")
+
+	code, body := h.do(t, http.MethodPost, "/api/v1/portgroups", map[string]interface{}{
+		"name": "app", "uplink": "eno2", "vlan": 100,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("port group: want 201, got %d (%v)", code, body)
+	}
+	if body["bridge"] != "pg-app" {
+		t.Fatalf("unexpected bridge: %v", body["bridge"])
+	}
+
+	// It is a normal libvirt network, so the VM wizard and the VM itself use it
+	// by name - that is the whole point.
+	if _, err := h.hv.GetNetwork(context.Background(), "app"); err != nil {
+		t.Fatalf("the network was not defined: %v", err)
+	}
+	code, vm := h.do(t, http.MethodPost, "/api/v1/vms", map[string]interface{}{
+		"name": "web", "template": "debian-12", "network": "app",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create on a port group: want 201, got %d (%v)", code, vm)
+	}
+	nics, _ := vm["interfaces"].([]interface{})
+	if len(nics) != 1 || nics[0].(map[string]interface{})["network"] != "app" {
+		t.Fatalf("the machine is not on the port group: %v", vm["interfaces"])
+	}
+
+	// The management uplink is refused: the panel must not cut its own path.
+	if code, _ := h.do(t, http.MethodPost, "/api/v1/portgroups", map[string]interface{}{
+		"name": "oops", "uplink": "eno1", "vlan": 0,
+	}); code != http.StatusConflict {
+		t.Fatalf("management uplink: want 409, got %d", code)
+	}
+
+	// Untagged network on a free uplink works too, and the port group list shows it.
+	code, flat := h.do(t, http.MethodPost, "/api/v1/portgroups", map[string]interface{}{
+		"name": "flat", "uplink": "eno3", "vlan": 0,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("untagged port group: want 201, got %d (%v)", code, flat)
+	}
+	code, list := h.do(t, http.MethodGet, "/api/v1/portgroups", nil)
+	if code != http.StatusOK {
+		t.Fatalf("list: want 200, got %d", code)
+	}
+	if pgs, _ := list["portgroups"].([]interface{}); len(pgs) < 2 {
+		t.Fatalf("port groups missing from the list: %v", list)
 	}
 }
 

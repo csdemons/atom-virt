@@ -68,7 +68,10 @@ function toast(message, isError) {
   toastTimer = setTimeout(() => box.classList.add("hidden"), 4000);
 }
 
-const state = { vms: [], templates: [], networks: [], datastores: [], isos: [], hostBridges: [] };
+const state = {
+  vms: [], templates: [], networks: [], datastores: [], isos: [],
+  hostBridges: [], hostInterfaces: [], managementPorts: [],
+};
 
 // --- render ----------------------------------------------------------------
 
@@ -629,6 +632,8 @@ async function loadInterfaces() {
   try {
     const data = await api("/host/interfaces");
     state.managementPorts = data.management || [];
+    state.hostInterfaces = data.interfaces || [];
+    fillUplinks();
     const list = data.interfaces || [];
     body.replaceChildren();
     empty.classList.toggle("hidden", list.length > 0);
@@ -871,6 +876,9 @@ function bindLogin() {
 
   // ISO upload: the file goes straight to the server, which streams it to disk
   // and computes the checksum; the panel only shows progress by toast.
+  const pgForm = document.getElementById("newportgroup");
+  if (pgForm) pgForm.addEventListener("submit", createPortGroup);
+
   const isoForm = document.getElementById("iso-upload");
   if (isoForm) {
     isoForm.addEventListener("submit", async (event) => {
@@ -1228,6 +1236,48 @@ async function loadHostBridges() {
     if (previous) select.value = previous;
   } catch (e) {
     /* a viewer may not read host interfaces; the select stays empty */
+  }
+}
+
+// fillUplinks offers the physical adapters a port group can be built on. The
+// links that carry the host's own address are marked and refused by the server.
+function fillUplinks() {
+  const select = document.getElementById("uplink-select");
+  if (!select) return;
+  const previous = select.value;
+  select.replaceChildren();
+  const mgmt = state.managementPorts || [];
+  for (const iface of state.hostInterfaces || []) {
+    if ((iface.master || "") !== "") continue; // already a port of something
+    if (!/^[a-z]/.test(iface.name)) continue; // skip lo and other odd names
+    const marked = mgmt.includes(iface.name) ? " · управление" : "";
+    select.append(el("option", {
+      value: iface.name,
+      text: iface.name + (iface.state === "UP" ? "" : " · down") + marked,
+    }));
+  }
+  if (previous) select.value = previous;
+}
+
+// createPortGroup is the ESXi-style action: uplink + VLAN, one step.
+async function createPortGroup(event) {
+  event.preventDefault();
+  const form = event.target;
+  const f = form.elements;
+  const payload = {
+    name: f["name"].value.trim(),
+    uplink: f["uplink"].value,
+    vlan: Number(f["vlan"].value) || 0,
+  };
+  try {
+    const created = await api("/portgroups", { method: "POST", body: JSON.stringify(payload) });
+    toast("сеть " + created.name + " создана на " + created.uplink +
+      (created.vlan ? " (VLAN " + created.vlan + ")" : " (без тега)"));
+    form.reset();
+    await loadNetworks();
+    await loadHostBridges();
+  } catch (e) {
+    toast(e.message, true);
   }
 }
 

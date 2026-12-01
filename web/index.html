@@ -123,10 +123,27 @@
 
   <section id="tab-net" class="hidden">
     <div class="row">
-      <h2>Сети</h2>
+      <h2>Сети и VLAN</h2>
       <div class="spacer"></div>
       <button id="newnettoggle">Создать сеть</button>
     </div>
+    <div class="note">
+      Как в ESXi: физический адаптер (аплинк) + VLAN = сеть, которую выбирает карта ВМ.
+      «Порт-группа» создаёт VLAN-интерфейс и мост на хосте одним действием, ВМ подключается
+      к сети по имени и мостов не видит.
+    </div>
+
+    <form id="newportgroup" class="card">
+      <div class="row"><h3>Новая порт-группа (аплинк + VLAN)</h3></div>
+      <div class="grid">
+        <label>Имя сети<input name="name" placeholder="app-net" pattern="[a-z0-9][a-z0-9-]*" required></label>
+        <label>Аплинк<select name="uplink" id="uplink-select" required></select></label>
+        <label>VLAN ID<input name="vlan" type="number" min="0" max="4094" value="0" placeholder="0 — без тега"></label>
+      </div>
+      <div class="row end">
+        <button type="submit">Создать порт-группу</button>
+      </div>
+    </form>
 
     <form id="newnet" class="card hidden">
       <div class="grid">

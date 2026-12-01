@@ -169,6 +169,16 @@ func (m *Manager) Interfaces(ctx context.Context) ([]Interface, error) {
 	return parseInterfaces(out)
 }
 
+// hasIface reports whether an interface is already in the listing.
+func hasIface(ifaces []Interface, name string) bool {
+	for _, iface := range ifaces {
+		if iface.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 // Objects returns the persisted, confirmed objects.
 func (m *Manager) Objects() []Request {
 	m.mu.Lock()
@@ -219,6 +229,14 @@ func (m *Manager) Apply(ctx context.Context, req Request) (Transaction, error) {
 	ifaces, err := m.Interfaces(ctx)
 	if err != nil {
 		return Transaction{}, err
+	}
+	// Objects the panel created a moment ago are real even when a stale listing
+	// does not show them yet: a bridge is built on the VLAN interface that the
+	// previous step just created.
+	for _, obj := range m.Objects() {
+		if obj.Name != "" && !hasIface(ifaces, obj.Name) {
+			ifaces = append(ifaces, Interface{Name: obj.Name, State: "UP"})
+		}
 	}
 	plan, err := buildPlan(req, ifaces)
 	if err != nil {
